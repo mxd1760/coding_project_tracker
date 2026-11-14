@@ -14,8 +14,8 @@ pub struct Database {
 impl Database {
     /// Creates and opens a new database at the specified path.
     /// Initializes schema if needed.
-    pub fn open<P: AsRef<Path>>(path: P) -> Result<Self, DbError> {
-        let conn = Connection::open(path.as_ref()).map_err(DbError::Io)?;
+    pub fn open<P: AsRef<Path>>(path: P) -> Result<Self,Box<dyn std::error::Error>> {
+        let conn = Connection::open(path.as_ref()).map_err(|arg0: rusqlite::Error| DbError::Io(std::io::Error::other(arg0.to_string())))?;
         
         // Initialize schema
         Self::init_schema(&conn)?;
@@ -24,7 +24,7 @@ impl Database {
     }
 
     /// Initializes the database schema.
-    fn init_schema(conn: &Connection) -> Result<(), DbError> {
+    fn init_schema(conn: &Connection) -> Result<(), Box<dyn std::error::Error>> {
         const VERSION: &str = "1";
 
         // Create tags table for unique technologies and skills
@@ -112,14 +112,14 @@ impl Database {
     }
 
     /// Opens an existing database or creates a new one.
-    pub fn open_or_create<P: AsRef<Path>>(path: P) -> Result<Self, DbError> {
+    pub fn open_or_create<P: AsRef<Path>>(path: P) -> Result<Self, Box<dyn std::error::Error>> {
         // Check if schema exists before opening
         let path_str = path.as_ref().to_string_lossy().to_string();
         let version_path = path.as_ref().with_file_name(".schema_version");
         
         if !version_path.exists() {
             // Schema doesn't exist, create fresh database
-            Self::open(path)?;
+            Self::open(path)
         } else {
             Self::open(path)
         }
@@ -127,7 +127,7 @@ impl Database {
 
     /// Returns a read-only database connection.
     pub fn read_connection(&self) -> Connection {
-        self.conn.clone()
+        self.conn
     }
 
     /// Returns the underlying database connection.
@@ -382,17 +382,16 @@ impl Database {
 
     /// Fetches the last inserted row ID.
     fn fetch_last_inserted_row_id(conn: &Connection) -> rusqlite::Result<i64> {
-        conn.last_insert_rowid().try_into()
-            .map_err(DbError::Query)
+        Ok(conn.last_insert_rowid())
     }
 
     /// Deletes a project by its ID.
     pub fn delete_project(&self, id: i64) -> ProjectResult<()> {
         let mut stmt = self.conn.prepare(
             "DELETE FROM projects WHERE id = ?",
-        )?;
+        ).unwrap();
 
-        stmt.execute([id])?;
+        stmt.execute([id]).unwrap();
         Ok(())
     }
 

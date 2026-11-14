@@ -3,6 +3,9 @@
 
 mod models;
 mod db;
+use std::path::PathBuf;
+
+use eframe::egui::{self, RichText};
 pub use models::{Project, ProjectStatus, Tag, TagCategory};
 pub use db::Database;
 
@@ -10,7 +13,7 @@ const DEFAULT_DB_PATH: &str = "coding_project_tracker.db";
 
 fn main() -> eframe::Result<()> {
     let native_options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::extents(1024.0, 768.0).build(),
+        // viewport: egui::ViewportBuilder::extents(1024.0, 768.0).build(),
         ..Default::default()
     };
 
@@ -21,7 +24,7 @@ fn main() -> eframe::Result<()> {
     )
 }
 
-#[derive(Clone)]
+
 struct App {
     db: Database,
     projects: Vec<Project>,
@@ -37,7 +40,7 @@ impl App {
         let db_path = PathBuf::from(DEFAULT_DB_PATH);
         let db = Database::open(&db_path).unwrap_or_else(|e| panic!("Database error: {:?}", e));
         let projects = match db.search_projects("") {
-            Ok(result) => result.0,
+            Ok(result) => result,
             Err(e) => {
                 eprintln!("Failed to load projects: {:?}", e);
                 vec![]
@@ -54,6 +57,10 @@ impl App {
         }
     }
 
+    
+}
+
+impl eframe::App for App{
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         egui::CentralPanel::default()
             .show(ctx, |ui| {
@@ -61,10 +68,10 @@ impl App {
                 ui.separator();
                 // Project list
                 if self.projects.is_empty() {
-                    ui.label(&RichText::new("No projects yet"));
+                    ui.label(RichText::new("No projects yet"));
                 } else {
                     for project in &self.projects {
-                        ui.label(&RichText::new(&project.name).strong());
+                        ui.label(RichText::new(&project.name).strong());
                         if let Some(desc) = &project.description {
                             ui.label(RichText::new(desc));
                         }
@@ -78,7 +85,5 @@ impl App {
             });
     }
 }
-
-            
 
 
