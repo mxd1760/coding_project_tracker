@@ -2,7 +2,7 @@ use eframe::egui;
 use crate::models::project::Project;
 use crate::database::connection::Database;
 
-#[derive(Debug)]
+// #[derive(Debug)]
 pub struct ProjectTrackerApp {
     database: Database,
     projects: Vec<Project>,

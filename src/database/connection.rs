@@ -1,6 +1,7 @@
 use sqlite::{Connection, State};
 use std::path::Path;
 
+// #[derive(Debug)]
 pub struct Database {
     connection: Connection,
 }
