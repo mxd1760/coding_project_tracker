@@ -1,1 +1,5 @@
 /target
+
+# Local AI assistant files (not for the public repo)
+.clinerules
+CLAUDE.local.md
