@@ -43,6 +43,10 @@ const MIGRATIONS: &[&str] = &[
 
     CREATE INDEX project_tags_by_tag ON project_tags(tag_id);
     "#,
+    // v2: folder-style grouping ('/'-separated), e.g. "Rust/Tinkering Projects"
+    r#"
+    ALTER TABLE projects ADD COLUMN group_path TEXT;
+    "#,
 ];
 
 pub const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
@@ -111,7 +115,7 @@ impl ToSql for TagKind {
 }
 
 const PROJECT_COLUMNS: &str = "p.id, p.name, p.description, p.repo_url, p.local_dir, p.status, \
-                               p.next_action, p.created_at, p.updated_at";
+                               p.next_action, p.created_at, p.updated_at, p.group_path";
 
 pub struct Database {
     conn: Connection,
@@ -172,8 +176,9 @@ impl Database {
         let tx = self.conn.transaction()?;
         tx.execute(
             "INSERT INTO projects
-                (name, description, repo_url, local_dir, status, next_action, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
+                (name, description, repo_url, local_dir, status, next_action, created_at, updated_at,
+                 group_path)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, ?8)",
             params![
                 data.name,
                 data.description,
@@ -181,7 +186,8 @@ impl Database {
                 data.local_dir,
                 data.status,
                 data.next_action,
-                now
+                now,
+                data.group
             ],
         )?;
         let id = tx.last_insert_rowid();
@@ -210,8 +216,8 @@ impl Database {
         let changed = tx.execute(
             "UPDATE projects
              SET name = ?1, description = ?2, repo_url = ?3, local_dir = ?4,
-                 status = ?5, next_action = ?6, updated_at = ?7
-             WHERE id = ?8",
+                 status = ?5, next_action = ?6, updated_at = ?7, group_path = ?8
+             WHERE id = ?9",
             params![
                 data.name,
                 data.description,
@@ -220,6 +226,7 @@ impl Database {
                 data.status,
                 data.next_action,
                 Utc::now(),
+                data.group,
                 id
             ],
         )?;
@@ -234,9 +241,14 @@ impl Database {
     /// Mark a project as archived. Its data is kept; it can be un-archived by
     /// editing its status.
     pub fn archive_project(&mut self, id: i64) -> DbResult<Project> {
+        self.set_status(id, ProjectStatus::Archived)
+    }
+
+    /// Change only a project's status.
+    pub fn set_status(&mut self, id: i64, status: ProjectStatus) -> DbResult<Project> {
         let changed = self.conn.execute(
             "UPDATE projects SET status = ?1, updated_at = ?2 WHERE id = ?3",
-            params![ProjectStatus::Archived, Utc::now(), id],
+            params![status, Utc::now(), id],
         )?;
         if changed == 0 {
             return Err(DbError::NotFound(id));
@@ -283,6 +295,14 @@ impl Database {
             }
         }
 
+        if let Some(group) = &query.group {
+            sql.push_str(
+                " AND (p.group_path = ? COLLATE NOCASE OR p.group_path LIKE ? ESCAPE '\\')",
+            );
+            args.push(Value::Text(group.clone()));
+            args.push(Value::Text(format!("{}/%", escape_like(group))));
+        }
+
         sql.push_str(match query.sort {
             SortOrder::Name => " ORDER BY p.name COLLATE NOCASE, p.id",
             SortOrder::LastModified => " ORDER BY p.updated_at DESC, p.id DESC",
@@ -307,6 +327,19 @@ impl Database {
             .query_map([kind], |r| r.get(0))?
             .collect::<Result<Vec<String>, _>>()?;
         Ok(names)
+    }
+
+    /// Distinct group paths in use, sorted (without their ancestors; see
+    /// [`crate::model::groups_with_ancestors`]).
+    pub fn list_groups(&self) -> DbResult<Vec<String>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT DISTINCT group_path FROM projects WHERE group_path IS NOT NULL
+             ORDER BY group_path COLLATE NOCASE",
+        )?;
+        let groups = stmt
+            .query_map([], |r| r.get(0))?
+            .collect::<Result<Vec<String>, _>>()?;
+        Ok(groups)
     }
 
     fn load_tags(&self, project: &mut Project) -> DbResult<()> {
@@ -351,6 +384,7 @@ fn project_from_row(row: &Row<'_>) -> rusqlite::Result<Project> {
         next_action: row.get(6)?,
         created_at: row.get::<_, DateTime<Utc>>(7)?,
         updated_at: row.get::<_, DateTime<Utc>>(8)?,
+        group: row.get(9)?,
         technologies: Vec::new(),
         skills: Vec::new(),
     })
@@ -433,6 +467,7 @@ mod tests {
             description: "Portfolio tool".into(),
             repo_url: Some("https://github.com/me/tracker".into()),
             local_dir: Some("C:\\code\\tracker".into()),
+            group: Some("Rust/Tools".into()),
             status: ProjectStatus::Active,
             technologies: vec!["Rust".into(), "SQLite".into()],
             skills: vec!["GUI design".into()],
@@ -703,6 +738,84 @@ mod tests {
         // Untouched.
         let conn = Connection::open(&path).unwrap();
         assert_eq!(schema_version(&conn).unwrap(), SCHEMA_VERSION + 1);
+    }
+
+    #[test]
+    fn group_filter_matches_group_and_descendants() {
+        let mut db = Database::open_in_memory().unwrap();
+        for (name, group) in [
+            ("a", Some("Rust")),
+            ("b", Some("rust/Tinkering")),
+            ("c", Some("Rust/Tinkering/Deep")),
+            ("d", Some("Rustacean")),
+            ("e", Some("Ru_t")),
+            ("f", None),
+        ] {
+            let mut d = data(name, &[], &[]);
+            d.group = group.map(Into::into);
+            db.create_project(&d).unwrap();
+        }
+        let in_group = |g: &str| {
+            let q = ProjectQuery {
+                group: Some(g.into()),
+                sort: SortOrder::Name,
+                ..Default::default()
+            };
+            db.list_projects(&q)
+                .unwrap()
+                .into_iter()
+                .map(|p| p.name)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(in_group("Rust"), vec!["a", "b", "c"]);
+        assert_eq!(in_group("Rust/Tinkering"), vec!["b", "c"]);
+        assert_eq!(in_group("Ru_t"), vec!["e"]);
+        assert_eq!(
+            db.list_groups().unwrap(),
+            vec!["Ru_t", "Rust", "rust/Tinkering", "Rust/Tinkering/Deep", "Rustacean"]
+        );
+    }
+
+    #[test]
+    fn set_status_changes_only_status() {
+        let mut db = Database::open_in_memory().unwrap();
+        let mut d = data("Imported", &["Rust"], &[]);
+        d.status = ProjectStatus::Unset;
+        let p = db.create_project(&d).unwrap();
+        let q = ProjectQuery {
+            status: Some(ProjectStatus::Unset),
+            ..Default::default()
+        };
+        assert_eq!(db.list_projects(&q).unwrap().len(), 1);
+        let updated = db.set_status(p.id, ProjectStatus::Active).unwrap();
+        assert_eq!(updated.status, ProjectStatus::Active);
+        assert_eq!(updated.technologies, vec!["Rust"]);
+        assert!(db.list_projects(&q).unwrap().is_empty());
+    }
+
+    #[test]
+    fn migrating_v1_database_keeps_data_and_makes_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("projects.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(MIGRATIONS[0]).unwrap();
+            conn.pragma_update(None, "user_version", 1).unwrap();
+            conn.execute(
+                "INSERT INTO projects (name, status, created_at, updated_at)
+                 VALUES ('Old', 'active', '2025-01-01T00:00:00Z', '2025-01-01T00:00:00Z')",
+                [],
+            )
+            .unwrap();
+        }
+        let db = Database::open(&path).unwrap();
+        assert_eq!(schema_version(&db.conn).unwrap(), SCHEMA_VERSION);
+        assert!(backup_path(&path, 1).exists());
+        let all = db.list_projects(&all()).unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].name, "Old");
+        assert_eq!(all[0].status, ProjectStatus::Active);
+        assert_eq!(all[0].group, None);
     }
 
     #[test]

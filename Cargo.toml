@@ -1,5 +1,5 @@
 [package]
-name = "coding_project_tracker_2"
+name = "coding_project_tracker"
 version = "0.1.0"
 edition = "2024"
 
@@ -15,8 +15,10 @@ path = "src/main.rs"
 chrono = { version = "0.4", features = ["serde"] }
 directories = "6"
 eframe = "0.35"
+rfd = "0.18.0"
 rusqlite = { version = "0.40", features = ["bundled", "chrono"] }
 serde = { version = "1", features = ["derive"] }
+serde_json = "1.0.154"
 
 [dev-dependencies]
 tempfile = "3"

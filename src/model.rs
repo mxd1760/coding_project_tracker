@@ -13,6 +13,8 @@ use std::fmt;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ProjectStatus {
+    /// No status chosen yet (e.g. a freshly imported project).
+    Unset,
     Planned,
     Active,
     Paused,
@@ -21,7 +23,17 @@ pub enum ProjectStatus {
 }
 
 impl ProjectStatus {
-    pub const ALL: [ProjectStatus; 5] = [
+    pub const ALL: [ProjectStatus; 6] = [
+        ProjectStatus::Unset,
+        ProjectStatus::Planned,
+        ProjectStatus::Active,
+        ProjectStatus::Paused,
+        ProjectStatus::Complete,
+        ProjectStatus::Archived,
+    ];
+
+    /// Statuses a user actively picks (everything except `Unset`).
+    pub const ASSIGNABLE: [ProjectStatus; 5] = [
         ProjectStatus::Planned,
         ProjectStatus::Active,
         ProjectStatus::Paused,
@@ -32,6 +44,7 @@ impl ProjectStatus {
     /// Stable identifier used for storage.
     pub fn as_str(self) -> &'static str {
         match self {
+            ProjectStatus::Unset => "unset",
             ProjectStatus::Planned => "planned",
             ProjectStatus::Active => "active",
             ProjectStatus::Paused => "paused",
@@ -46,6 +59,7 @@ impl ProjectStatus {
 
     pub fn label(self) -> &'static str {
         match self {
+            ProjectStatus::Unset => "Unset",
             ProjectStatus::Planned => "Planned",
             ProjectStatus::Active => "Active",
             ProjectStatus::Paused => "Paused",
@@ -56,6 +70,7 @@ impl ProjectStatus {
 
     pub fn description(self) -> &'static str {
         match self {
+            ProjectStatus::Unset => "No status chosen yet",
             ProjectStatus::Planned => "Intended for future development",
             ProjectStatus::Active => "Currently receiving development",
             ProjectStatus::Paused => "Intentionally on hold",
@@ -97,6 +112,8 @@ pub struct Project {
     pub description: String,
     pub repo_url: Option<String>,
     pub local_dir: Option<String>,
+    /// Folder-style grouping such as `Rust/Tinkering Projects` ('/'-separated).
+    pub group: Option<String>,
     pub status: ProjectStatus,
     pub technologies: Vec<String>,
     pub skills: Vec<String>,
@@ -112,6 +129,8 @@ pub struct ProjectData {
     pub description: String,
     pub repo_url: Option<String>,
     pub local_dir: Option<String>,
+    /// See [`Project::group`]. Always normalized with [`normalize_group`].
+    pub group: Option<String>,
     pub status: ProjectStatus,
     pub technologies: Vec<String>,
     pub skills: Vec<String>,
@@ -126,6 +145,7 @@ impl ProjectData {
             description: String::new(),
             repo_url: None,
             local_dir: None,
+            group: None,
             status: ProjectStatus::Planned,
             technologies: Vec::new(),
             skills: Vec::new(),
@@ -141,6 +161,7 @@ impl From<&Project> for ProjectData {
             description: p.description.clone(),
             repo_url: p.repo_url.clone(),
             local_dir: p.local_dir.clone(),
+            group: p.group.clone(),
             status: p.status,
             technologies: p.technologies.clone(),
             skills: p.skills.clone(),
@@ -159,6 +180,8 @@ pub struct ProjectForm {
     pub description: String,
     pub repo_url: String,
     pub local_dir: String,
+    /// Folder path; '/' or '\' separated.
+    pub group: String,
     pub status: Option<ProjectStatus>,
     /// Comma-separated.
     pub technologies: String,
@@ -174,6 +197,7 @@ impl ProjectForm {
             description: p.description.clone(),
             repo_url: p.repo_url.clone().unwrap_or_default(),
             local_dir: p.local_dir.clone().unwrap_or_default(),
+            group: p.group.clone().unwrap_or_default(),
             status: Some(p.status),
             technologies: p.technologies.join(", "),
             skills: p.skills.join(", "),
@@ -200,6 +224,11 @@ impl ProjectForm {
             }
         };
 
+        let group = normalize_group(&self.group);
+        if group.as_ref().is_some_and(|g| g.chars().count() > MAX_NAME_LEN) {
+            errors.push(format!("Group must be at most {MAX_NAME_LEN} characters."));
+        }
+
         let technologies = match parse_tags(&self.technologies) {
             Ok(t) => t,
             Err(e) => {
@@ -224,6 +253,7 @@ impl ProjectForm {
             description: self.description.trim().to_string(),
             repo_url,
             local_dir: non_empty(&self.local_dir),
+            group,
             status: self.status.unwrap_or(ProjectStatus::Planned),
             technologies,
             skills,
@@ -235,6 +265,34 @@ impl ProjectForm {
 fn non_empty(s: &str) -> Option<String> {
     let t = s.trim();
     (!t.is_empty()).then(|| t.to_string())
+}
+
+/// Normalize a group path: accept '/' or '\' separators, collapse whitespace in
+/// each segment, drop empty segments, and join with '/'. Empty means "no group".
+pub fn normalize_group(input: &str) -> Option<String> {
+    let parts: Vec<String> = input
+        .split(['/', '\\'])
+        .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|s| !s.is_empty())
+        .collect();
+    (!parts.is_empty()).then(|| parts.join("/"))
+}
+
+/// Every group in `groups` plus all of their ancestors, sorted and
+/// de-duplicated case-insensitively. `["A/B/C"]` gives `["A", "A/B", "A/B/C"]`.
+pub fn groups_with_ancestors(groups: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for g in groups {
+        let parts: Vec<&str> = g.split('/').collect();
+        for i in 1..=parts.len() {
+            let prefix = parts[..i].join("/");
+            if !out.iter().any(|o| o.to_lowercase() == prefix.to_lowercase()) {
+                out.push(prefix);
+            }
+        }
+    }
+    out.sort_by_key(|s| s.to_lowercase());
+    out
 }
 
 /// Empty input means "no URL". Otherwise require an http(s) URL with a host
@@ -311,6 +369,8 @@ pub struct ProjectQuery {
     pub technology: Option<String>,
     /// Only projects tagged with this skill (case-insensitive).
     pub skill: Option<String>,
+    /// Only projects in this group or a group nested inside it (case-insensitive).
+    pub group: Option<String>,
     pub sort: SortOrder,
 }
 
@@ -324,6 +384,7 @@ mod tests {
             assert_eq!(ProjectStatus::parse(status.as_str()), Some(status));
         }
         assert_eq!(ProjectStatus::parse("bogus"), None);
+        assert!(!ProjectStatus::ASSIGNABLE.contains(&ProjectStatus::Unset));
     }
 
     #[test]
@@ -332,6 +393,21 @@ mod tests {
         assert_eq!(tags, vec!["Rust", "egui", "systems programming"]);
         assert!(parse_tags("").unwrap().is_empty());
         assert!(parse_tags(&"x".repeat(MAX_TAG_LEN + 1)).is_err());
+    }
+
+    #[test]
+    fn group_normalization_and_ancestors() {
+        assert_eq!(normalize_group(""), None);
+        assert_eq!(normalize_group(" / \\ "), None);
+        assert_eq!(normalize_group("a\\b/ c  d "), Some("a/b/c d".into()));
+        assert_eq!(
+            groups_with_ancestors(&[
+                "Rust/Tinkering".into(),
+                "rust/Games".into(),
+                "Godot".into()
+            ]),
+            vec!["Godot", "Rust", "rust/Games", "Rust/Tinkering"]
+        );
     }
 
     #[test]
@@ -364,6 +440,7 @@ mod tests {
             description: " desc ".into(),
             repo_url: "".into(),
             local_dir: "  ".into(),
+            group: " Rust \\ Tinkering  Projects/ ".into(),
             status: Some(ProjectStatus::Active),
             technologies: "Rust, SQLite".into(),
             skills: "GUI design".into(),
@@ -374,6 +451,7 @@ mod tests {
         assert_eq!(data.description, "desc");
         assert_eq!(data.repo_url, None);
         assert_eq!(data.local_dir, None);
+        assert_eq!(data.group.as_deref(), Some("Rust/Tinkering Projects"));
         assert_eq!(data.next_action, None);
         assert_eq!(data.status, ProjectStatus::Active);
         assert_eq!(data.technologies, vec!["Rust", "SQLite"]);
@@ -389,6 +467,7 @@ mod tests {
             description: "D".into(),
             repo_url: Some("https://example.com/r".into()),
             local_dir: Some("C:\\code\\p".into()),
+            group: Some("Games/Prototypes".into()),
             status: ProjectStatus::Paused,
             technologies: vec!["Rust".into(), "egui".into()],
             skills: vec!["Testing".into()],

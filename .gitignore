@@ -1,5 +1,8 @@
 /target
 
+# Editor settings (personal, not needed to build or run)
+.vscode/
+
 # Local AI assistant files (not for the public repo)
 .clinerules
 CLAUDE.local.md
