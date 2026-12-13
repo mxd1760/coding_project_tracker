@@ -6,12 +6,16 @@
 use chrono::{DateTime, Local, Utc};
 use eframe::egui::{self, Color32, RichText};
 use project_tracker::db::Database;
+use project_tracker::dupes::{self, DuplicateGroup};
 use project_tracker::import::{self, Candidate, Plan};
 use project_tracker::model::{
-    Project, ProjectForm, ProjectQuery, ProjectStatus, SortOrder, TagKind, groups_with_ancestors,
-    parse_tags, validate_repo_url,
+    DUPLICATE_LABEL, MAX_NAME_LEN, Project, ProjectForm, ProjectQuery, ProjectStatus, SortOrder,
+    TagKind,
+    SuggestMode, apply_suggestion, groups_with_ancestors, normalize_group, parse_tags,
+    suggestions, validate_repo_url,
 };
-use project_tracker::{github, scan};
+use project_tracker::selection::Selection;
+use project_tracker::{github, launch, scan};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -32,6 +36,66 @@ enum View {
     },
     /// Reviewing repositories found by a folder scan or on GitHub.
     Import(Box<ImportView>),
+    /// Several projects selected: bulk changes and a side-by-side comparison.
+    Bulk,
+    /// Groups of projects that look like copies of each other.
+    Duplicates(Box<DupesView>),
+}
+
+/// What a rename dialog renames, with its current name.
+#[derive(Clone)]
+enum RenameTarget {
+    Group(String),
+    Tag(TagKind, String),
+}
+
+struct RenameDialog {
+    target: RenameTarget,
+    text: String,
+    error: Option<String>,
+    /// Put the cursor in the text field on the first frame.
+    focus: bool,
+}
+
+/// Section headings for projects without any technology / label.
+const NO_TECH: &str = "No technology";
+const NO_LABEL: &str = "No label";
+
+struct DupesView {
+    groups: Vec<DuplicateGroup>,
+    /// Every project, by id, as of when the groups were found.
+    projects: HashMap<i64, Project>,
+}
+
+/// How the project list is laid out.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ListLayout {
+    /// A tree by folder group.
+    Folders,
+    /// One section per label (a project shows under each of its labels).
+    Labels,
+    /// No grouping; split into sections when sorted by status or technology.
+    Flat,
+}
+
+impl ListLayout {
+    const ALL: [ListLayout; 3] = [ListLayout::Folders, ListLayout::Labels, ListLayout::Flat];
+
+    fn label(self) -> &'static str {
+        match self {
+            ListLayout::Folders => "Folders",
+            ListLayout::Labels => "Labels",
+            ListLayout::Flat => "Flat",
+        }
+    }
+}
+
+/// Text typed into the bulk-edit panel.
+#[derive(Default)]
+struct BulkForm {
+    group: String,
+    label: String,
+    technology: String,
 }
 
 #[derive(Clone)]
@@ -46,15 +110,21 @@ struct ImportRow {
     selected: bool,
 }
 
+/// What the background import job sends back: the candidates, plus an
+/// optional note for the user (e.g. why ownership couldn't be checked).
+type ImportResult = Result<(Vec<Candidate>, Option<String>), String>;
+
 struct ImportView {
     source: ImportSource,
     /// Set while the background scan / gh call is running.
-    pending: Option<Receiver<Result<Vec<Candidate>, String>>>,
+    pending: Option<Receiver<ImportResult>>,
+    note: Option<String>,
     /// Live counters for a folder scan; setting `cancel` stops it.
     progress: Arc<scan::Progress>,
     rows: Vec<ImportRow>,
     error: Option<String>,
-    show_forks: bool,
+    /// Show forks and other people's repositories.
+    show_others: bool,
     show_tracked: bool,
 }
 
@@ -67,8 +137,29 @@ impl ImportView {
         let job_progress = Arc::clone(&progress);
         std::thread::spawn(move || {
             let result = match &job {
-                ImportSource::Folder(root) => scan::scan_with_progress(root, &job_progress),
-                ImportSource::GitHub => github::fetch_repos(),
+                ImportSource::Folder(root) => {
+                    scan::scan_with_progress(root, &job_progress).map(|mut found| {
+                        // Ask GitHub which clones are forks or someone else's.
+                        let note = if found.iter().any(|c| c.github_owner().is_some()) {
+                            match (github::current_login(), github::fetch_repos()) {
+                                (Ok(login), Ok(repos)) => {
+                                    import::mark_foreign(&mut found, &login);
+                                    import::apply_github_info(&mut found, &repos);
+                                    None
+                                }
+                                _ => Some(
+                                    "Couldn't reach the GitHub CLI (gh), so forks and clones of \
+                                     other people's repositories aren't flagged."
+                                        .to_string(),
+                                ),
+                            }
+                        } else {
+                            None
+                        };
+                        (found, note)
+                    })
+                }
+                ImportSource::GitHub => github::fetch_repos().map(|repos| (repos, None)),
             };
             // The receiver is gone if the user cancelled; nothing to do then.
             let _ = tx.send(result);
@@ -76,10 +167,11 @@ impl ImportView {
         ImportView {
             source,
             pending: Some(rx),
+            note: None,
             progress,
             rows: Vec::new(),
             error: None,
-            show_forks: true,
+            show_others: true,
             show_tracked: true,
         }
     }
@@ -89,7 +181,7 @@ impl ImportView {
     }
 
     fn is_visible(&self, row: &ImportRow) -> bool {
-        (self.show_forks || !row.candidate.is_fork)
+        (self.show_others || !row.candidate.is_others())
             && (self.show_tracked || !matches!(row.plan, Plan::UpToDate { .. }))
     }
 
@@ -113,14 +205,39 @@ struct StatusQueue {
 }
 
 enum Action {
+    /// Show one project (from anywhere but a list click).
     Select(i64),
+    /// A click on a list row; `index` is its position in this frame's list order.
+    Click {
+        id: i64,
+        index: usize,
+        ctrl: bool,
+        shift: bool,
+    },
+    /// Select exactly these (e.g. a duplicate group).
+    SelectIds(Vec<i64>),
+    SelectAll,
+    ClearSelection,
+    /// Arrow keys: move the selection up (-1) or down (+1) the list.
+    MoveSelection(i32),
     New,
     Edit(i64),
     Save,
     CancelEdit,
-    RequestArchive(i64),
-    ConfirmArchive(i64),
-    CancelArchive,
+    BulkStatus(Vec<i64>, ProjectStatus),
+    /// `None` takes the projects out of their group.
+    BulkGroup(Vec<i64>, Option<String>),
+    BulkFavorite(Vec<i64>, bool),
+    /// Add (`true`) or remove tags of one kind.
+    BulkTag(Vec<i64>, TagKind, Vec<String>, bool),
+    FindDuplicates,
+    /// Open the rename dialog.
+    StartRename(RenameTarget),
+    ConfirmRename,
+    CancelRename,
+    RequestMerge(i64),
+    ConfirmMerge(i64),
+    CancelMerge,
     FilterByTag(TagKind, String),
     FilterByGroup(String),
     ClearFilters,
@@ -131,8 +248,18 @@ enum Action {
     CancelImport,
     AssignStatuses,
     SetStatus(i64, ProjectStatus),
+    SetFavorite(i64, bool),
     SkipStatus,
     StopStatuses,
+    Launch(i64, LaunchKind),
+}
+
+#[derive(Clone, Copy)]
+enum LaunchKind {
+    Run,
+    Folder,
+    Editor,
+    Terminal,
 }
 
 pub struct TrackerApp {
@@ -145,14 +272,31 @@ pub struct TrackerApp {
     current: Option<Project>,
     technologies: Vec<String>,
     skills: Vec<String>,
+    labels: Vec<String>,
     /// Every group in use, plus ancestors, for the group filter.
     groups: Vec<String>,
-    /// How many projects have status `Unset`.
-    unset_count: usize,
-    /// Show the project list as a folder tree.
-    group_by_folder: bool,
+    /// How many projects have each status, ignoring filters.
+    status_counts: HashMap<ProjectStatus, usize>,
+    layout: ListLayout,
     view: View,
-    confirm_archive: Option<i64>,
+    /// Highlighted projects. One selected shows its details; more open the
+    /// bulk view. May include projects the filters currently hide.
+    selection: Selection,
+    /// Project ids in the order the list last drew them (a project can
+    /// appear more than once, e.g. as a favorite and in its folder).
+    list_order: Vec<i64>,
+    /// Scroll the list to this project on the next frame.
+    scroll_to: Option<i64>,
+    /// The selected projects, loaded, for the bulk view.
+    selected_projects: Vec<Project>,
+    bulk: BulkForm,
+    /// Count "game" and "game2" as copies when finding duplicates.
+    dupes_numbered: bool,
+    /// The bulk view was opened from the duplicates list.
+    from_dupes: bool,
+    /// The project to keep when merging the selection.
+    confirm_merge: Option<i64>,
+    rename: Option<RenameDialog>,
     status_queue: Option<StatusQueue>,
     message: Option<(String, bool)>,
 }
@@ -167,16 +311,32 @@ impl TrackerApp {
             current: None,
             technologies: Vec::new(),
             skills: Vec::new(),
+            labels: Vec::new(),
             groups: Vec::new(),
-            unset_count: 0,
-            group_by_folder: true,
+            status_counts: HashMap::new(),
+            layout: ListLayout::Folders,
             view: View::Empty,
-            confirm_archive: None,
+            selection: Selection::default(),
+            list_order: Vec::new(),
+            scroll_to: None,
+            selected_projects: Vec::new(),
+            bulk: BulkForm::default(),
+            dupes_numbered: true,
+            from_dupes: false,
+            confirm_merge: None,
+            rename: None,
             status_queue: None,
             message: None,
         };
         app.reload();
         app
+    }
+
+    fn unset_count(&self) -> usize {
+        self.status_counts
+            .get(&ProjectStatus::Unset)
+            .copied()
+            .unwrap_or(0)
     }
 
     fn info(&mut self, msg: impl Into<String>) {
@@ -196,23 +356,29 @@ impl TrackerApp {
         match (
             self.db.list_tags(TagKind::Technology),
             self.db.list_tags(TagKind::Skill),
+            self.db.list_tags(TagKind::Label),
         ) {
-            (Ok(t), Ok(s)) => {
+            (Ok(t), Ok(s), Ok(l)) => {
                 self.technologies = t;
                 self.skills = s;
+                self.labels = l;
             }
-            (Err(e), _) | (_, Err(e)) => self.error(format!("Could not load tags: {e}")),
+            (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
+                self.error(format!("Could not load tags: {e}"))
+            }
         }
         match self.db.list_groups() {
             Ok(g) => self.groups = groups_with_ancestors(&g),
             Err(e) => self.error(format!("Could not load groups: {e}")),
         }
-        match self.db.list_projects(&unset_query()) {
-            Ok(p) => self.unset_count = p.len(),
+        match self.db.status_counts() {
+            Ok(c) => self.status_counts = c,
             Err(e) => self.error(format!("Could not count projects: {e}")),
         }
-        if let View::Detail(id) = self.view {
-            self.load_current(id);
+        match self.view {
+            View::Detail(id) => self.load_current(id),
+            View::Bulk => self.load_selected(),
+            _ => {}
         }
     }
 
@@ -221,20 +387,253 @@ impl TrackerApp {
             Ok(Some(p)) => {
                 self.current = Some(p);
                 self.view = View::Detail(id);
+                if self.selection.single() != Some(id) {
+                    self.selection.set_one(id, &self.list_order);
+                }
             }
             Ok(None) => {
                 self.current = None;
                 self.view = View::Empty;
+                self.selection.clear();
                 self.error(format!("Project {id} no longer exists."));
             }
             Err(e) => self.error(format!("Could not load project: {e}")),
         }
     }
 
+    /// Load the selected projects for the bulk view, dropping any that no
+    /// longer exist.
+    fn load_selected(&mut self) {
+        let mut loaded = Vec::new();
+        for &id in self.selection.ids() {
+            match self.db.get_project(id) {
+                Ok(Some(p)) => loaded.push(p),
+                Ok(None) => {}
+                Err(e) => {
+                    self.message = Some((format!("Could not load project: {e}"), true));
+                    return;
+                }
+            }
+        }
+        // Same order as the list.
+        let pos = |id: i64| self.list_order.iter().position(|x| *x == id);
+        loaded.sort_by_key(|p| (pos(p.id).unwrap_or(usize::MAX), p.name.to_lowercase()));
+        self.selection.retain(|id| loaded.iter().any(|p| p.id == *id));
+        self.selected_projects = loaded;
+        if self.selection.len() < 2 {
+            self.apply_selection();
+        }
+    }
+
+    /// Show what's selected: nothing, one project's details, or the bulk view.
+    fn apply_selection(&mut self) {
+        match self.selection.single() {
+            Some(id) => self.load_current(id),
+            None if self.selection.is_empty() => {
+                if matches!(self.view, View::Detail(_) | View::Bulk) {
+                    self.view = View::Empty;
+                }
+                self.current = None;
+            }
+            None => {
+                self.view = View::Bulk;
+                self.confirm_merge = None;
+                self.load_selected();
+            }
+        }
+    }
+
+    /// Select one project, remembering where it is in the list for Shift-click.
+    fn select_one(&mut self, id: i64) {
+        self.selection.set_one(id, &self.list_order);
+        self.apply_selection();
+    }
+
+    fn click(&mut self, id: i64, index: usize, ctrl: bool, shift: bool) {
+        self.from_dupes = false;
+        self.selection.click(id, index, ctrl, shift, &self.list_order);
+        self.apply_selection();
+    }
+
+    /// Arrow keys: move to the next or previous project in the list.
+    fn move_selection(&mut self, delta: i32) {
+        if let Some(id) = self.selection.step(delta, &self.list_order) {
+            self.scroll_to = Some(id);
+            self.from_dupes = false;
+            self.apply_selection();
+        }
+    }
+
+    fn find_duplicates(&mut self) {
+        match self.db.list_projects(&ProjectQuery::all()) {
+            Ok(all) => {
+                let groups = dupes::find_duplicates(&all, self.dupes_numbered);
+                let projects = all.into_iter().map(|p| (p.id, p)).collect();
+                self.selection.clear();
+                self.current = None;
+                self.from_dupes = false;
+                self.view = View::Duplicates(Box::new(DupesView { groups, projects }));
+            }
+            Err(e) => self.error(format!("Could not load projects: {e}")),
+        }
+    }
+
+    fn merge(&mut self, keeper_id: i64) {
+        self.confirm_merge = None;
+        let Some(keeper) = self.selected_projects.iter().find(|p| p.id == keeper_id) else {
+            return;
+        };
+        let others: Vec<&Project> = self
+            .selected_projects
+            .iter()
+            .filter(|p| p.id != keeper_id)
+            .collect();
+        let data = dupes::merge_into(keeper, &others);
+        let other_ids: Vec<i64> = others.iter().map(|p| p.id).collect();
+        let any_favorite = others.iter().any(|p| p.favorite) && !keeper.favorite;
+        match self.db.merge_projects(keeper_id, &data, &other_ids) {
+            Ok(p) => {
+                if any_favorite {
+                    let _ = self.db.set_favorite(keeper_id, true);
+                }
+                self.info(format!(
+                    "Merged {} project(s) into \"{}\". They're now Archived with the label \
+                     \"{DUPLICATE_LABEL}\"; nothing was deleted.",
+                    other_ids.len(),
+                    p.name
+                ));
+                if self.from_dupes {
+                    let msg = self.message.take();
+                    self.reload();
+                    self.find_duplicates();
+                    self.message = msg;
+                } else {
+                    self.select_one(keeper_id);
+                    self.reload();
+                }
+            }
+            Err(e) => self.error(format!("Could not merge: {e}")),
+        }
+    }
+
+    /// A note for bulk changes whose result the status filter will hide.
+    fn hidden_note(&self, status: ProjectStatus) -> &'static str {
+        if self.query.shows(status) {
+            ""
+        } else {
+            " (hidden by the status filter; click its chip above the list to show them)"
+        }
+    }
+
     fn handle(&mut self, action: Action) {
         match action {
-            Action::Select(id) => self.load_current(id),
+            Action::Select(id) => self.select_one(id),
+            Action::Click {
+                id,
+                index,
+                ctrl,
+                shift,
+            } => self.click(id, index, ctrl, shift),
+            Action::SelectIds(ids) => {
+                self.from_dupes = matches!(self.view, View::Duplicates(_));
+                self.selection.set(ids);
+                self.apply_selection();
+            }
+            Action::SelectAll => {
+                self.selection.select_all(&self.list_order);
+                self.apply_selection();
+            }
+            Action::ClearSelection => {
+                self.selection.clear();
+                self.from_dupes = false;
+                self.apply_selection();
+            }
+            Action::MoveSelection(delta) => self.move_selection(delta),
+            Action::BulkStatus(ids, status) => match self.db.set_status_many(&ids, status) {
+                Ok(n) => {
+                    let note = if n > 0 { self.hidden_note(status) } else { "" };
+                    self.info(format!("Set {n} project(s) to {}{note}.", status.label()));
+                    self.reload();
+                }
+                Err(e) => self.error(format!("Could not set status: {e}")),
+            },
+            Action::BulkGroup(ids, group) => {
+                let group = group.as_deref().and_then(normalize_group);
+                match self.db.set_group_many(&ids, group.as_deref()) {
+                    Ok(n) => {
+                        self.info(match &group {
+                            Some(g) => format!("Moved {n} project(s) to group \"{g}\"."),
+                            None => format!("Took {n} project(s) out of their group."),
+                        });
+                        self.bulk.group.clear();
+                        self.reload();
+                    }
+                    Err(e) => self.error(format!("Could not change group: {e}")),
+                }
+            }
+            Action::BulkFavorite(ids, favorite) => {
+                match self.db.set_favorite_many(&ids, favorite) {
+                    Ok(n) => {
+                        self.info(if favorite {
+                            format!("Added {n} project(s) to favorites.")
+                        } else {
+                            format!("Removed {n} project(s) from favorites.")
+                        });
+                        self.reload();
+                    }
+                    Err(e) => self.error(format!("Could not change favorites: {e}")),
+                }
+            }
+            Action::BulkTag(ids, kind, names, add) => {
+                let mut changed = 0;
+                for name in &names {
+                    let result = if add {
+                        self.db.add_tag(&ids, kind, name)
+                    } else {
+                        self.db.remove_tag(&ids, kind, name)
+                    };
+                    match result {
+                        Ok(n) => changed += n,
+                        Err(e) => {
+                            self.error(format!("Could not change tags: {e}"));
+                            self.reload();
+                            return;
+                        }
+                    }
+                }
+                let what = format!("{} \"{}\"", kind.label().to_lowercase(), names.join("\", \""));
+                self.info(if add {
+                    format!("Added {what} ({changed} change(s)).")
+                } else {
+                    format!("Removed {what} ({changed} change(s)).")
+                });
+                match kind {
+                    TagKind::Label => self.bulk.label.clear(),
+                    TagKind::Technology => self.bulk.technology.clear(),
+                    TagKind::Skill => {}
+                }
+                self.reload();
+            }
+            Action::FindDuplicates => self.find_duplicates(),
+            Action::StartRename(target) => {
+                let text = match &target {
+                    RenameTarget::Group(g) => g.clone(),
+                    RenameTarget::Tag(_, t) => t.clone(),
+                };
+                self.rename = Some(RenameDialog {
+                    target,
+                    text,
+                    error: None,
+                    focus: true,
+                });
+            }
+            Action::ConfirmRename => self.rename(),
+            Action::CancelRename => self.rename = None,
+            Action::RequestMerge(id) => self.confirm_merge = Some(id),
+            Action::CancelMerge => self.confirm_merge = None,
+            Action::ConfirmMerge(id) => self.merge(id),
             Action::New => {
+                self.selection.clear();
                 self.view = View::Edit {
                     id: None,
                     form: Box::default(),
@@ -243,6 +642,9 @@ impl TrackerApp {
             }
             Action::Edit(id) => match self.db.get_project(id) {
                 Ok(Some(p)) => {
+                    if self.selection.single() != Some(id) {
+                        self.selection.set_one(id, &self.list_order);
+                    }
                     self.view = View::Edit {
                         id: Some(id),
                         form: Box::new(ProjectForm::from_project(&p)),
@@ -253,30 +655,15 @@ impl TrackerApp {
                 Err(e) => self.error(format!("Could not load project: {e}")),
             },
             Action::Save => self.save(),
-            Action::CancelEdit => {
-                self.view = match &self.view {
-                    View::Edit { id: Some(id), .. } => View::Detail(*id),
-                    _ => View::Empty,
-                };
-            }
-            Action::RequestArchive(id) => self.confirm_archive = Some(id),
-            Action::CancelArchive => self.confirm_archive = None,
-            Action::ConfirmArchive(id) => {
-                self.confirm_archive = None;
-                match self.db.archive_project(id) {
-                    Ok(p) => {
-                        self.info(format!("Archived \"{}\".", p.name));
-                        self.view = View::Detail(id);
-                        self.reload();
-                    }
-                    Err(e) => self.error(format!("Could not archive project: {e}")),
+            Action::CancelEdit => match &self.view {
+                View::Edit { id: Some(id), .. } => {
+                    let id = *id;
+                    self.load_current(id);
                 }
-            }
+                _ => self.view = View::Empty,
+            },
             Action::FilterByTag(kind, name) => {
-                match kind {
-                    TagKind::Technology => self.query.technology = Some(name),
-                    TagKind::Skill => self.query.skill = Some(name),
-                }
+                *self.query.tag_filter_mut(kind) = Some(name);
                 self.reload();
             }
             Action::FilterByGroup(group) => {
@@ -296,12 +683,14 @@ impl TrackerApp {
                     .set_title("Choose a folder to scan for git repositories")
                     .pick_folder()
                 {
+                    self.selection.clear();
                     self.view = View::Import(Box::new(ImportView::start(ImportSource::Folder(
                         root,
                     ))));
                 }
             }
             Action::ImportGitHub => {
+                self.selection.clear();
                 self.view = View::Import(Box::new(ImportView::start(ImportSource::GitHub)));
             }
             Action::CancelImport => {
@@ -332,6 +721,17 @@ impl TrackerApp {
                 }
                 Err(e) => self.error(format!("Could not set status: {e}")),
             },
+            Action::SetFavorite(id, favorite) => match self.db.set_favorite(id, favorite) {
+                Ok(p) => {
+                    self.info(if favorite {
+                        format!("Added \"{}\" to favorites.", p.name)
+                    } else {
+                        format!("Removed \"{}\" from favorites.", p.name)
+                    });
+                    self.reload();
+                }
+                Err(e) => self.error(format!("Could not change favorite: {e}")),
+            },
             Action::SkipStatus => {
                 if let Some(q) = &mut self.status_queue {
                     q.pos += 1;
@@ -339,6 +739,52 @@ impl TrackerApp {
                 self.advance_status_queue();
             }
             Action::StopStatuses => self.finish_status_queue(),
+            Action::Launch(id, kind) => match self.launch(id, kind) {
+                Ok(msg) => self.info(msg),
+                Err(e) => self.error(e),
+            },
+        }
+    }
+
+    fn launch(&mut self, id: i64, kind: LaunchKind) -> Result<String, String> {
+        let p = self
+            .db
+            .get_project(id)
+            .map_err(|e| format!("Could not load project: {e}"))?
+            .ok_or_else(|| format!("Project {id} no longer exists."))?;
+        let dir = launch::project_dir(&p)?;
+        match kind {
+            LaunchKind::Folder => {
+                launch::open_folder(&dir)?;
+                Ok(format!("Opened the folder of \"{}\".", p.name))
+            }
+            LaunchKind::Editor => {
+                launch::open_in_editor(&dir)?;
+                Ok(format!("Opened \"{}\" in VS Code.", p.name))
+            }
+            LaunchKind::Terminal => {
+                launch::open_terminal(&dir)?;
+                Ok(format!("Opened a terminal in \"{}\".", p.name))
+            }
+            LaunchKind::Run => {
+                let command = launch::effective_command(&p).ok_or_else(|| {
+                    format!(
+                        "\"{}\" has no run command. Add one with Edit (e.g. `cargo run`).",
+                        p.name
+                    )
+                })?;
+                let this_app = launch::is_this_app(&dir);
+                launch::run(&dir, &command, this_app)?;
+                let mut msg = format!("Started `{command}` for \"{}\".", p.name);
+                if this_app {
+                    msg.push_str(&format!(
+                        " This is the tracker itself, so it builds into {} to avoid \
+                         clashing with this running copy.",
+                        launch::self_target_dir(&dir).display()
+                    ));
+                }
+                Ok(msg)
+            }
         }
     }
 
@@ -387,12 +833,9 @@ impl TrackerApp {
         iv.pending = None;
         match result {
             Err(e) => iv.error = Some(e),
-            Ok(candidates) => {
-                let all = ProjectQuery {
-                    include_archived: true,
-                    ..Default::default()
-                };
-                match self.db.list_projects(&all) {
+            Ok((candidates, note)) => {
+                iv.note = note;
+                match self.db.list_projects(&ProjectQuery::all()) {
                     Ok(existing) => iv.rows = build_rows(candidates, &existing, iv.is_github()),
                     Err(e) => iv.error = Some(format!("Could not load projects: {e}")),
                 }
@@ -487,7 +930,8 @@ impl TrackerApp {
             self.reload();
             self.info(format!(
                 "Set the status of {} project(s). {} still Unset.",
-                q.assigned, self.unset_count
+                q.assigned,
+                self.unset_count()
             ));
         }
     }
@@ -498,15 +942,13 @@ impl TrackerApp {
 }
 
 fn unset_query() -> ProjectQuery {
-    ProjectQuery {
-        status: Some(ProjectStatus::Unset),
-        ..Default::default()
-    }
+    ProjectQuery::only(ProjectStatus::Unset)
 }
 
 /// Pair each candidate with what importing it would do, and pre-select:
-/// folder scans: everything new or with new information;
-/// GitHub: non-forks that match a tracked project or were pushed in the last year.
+/// anything that adds information to a tracked project; new repos that are
+/// the user's own work (not forks or other people's) — on GitHub, only those
+/// pushed in the last year. "Select all mine" in the UI selects the rest.
 fn build_rows(candidates: Vec<Candidate>, existing: &[Project], github: bool) -> Vec<ImportRow> {
     let recent = Utc::now() - chrono::Duration::days(365);
     candidates
@@ -515,8 +957,9 @@ fn build_rows(candidates: Vec<Candidate>, existing: &[Project], github: bool) ->
             let plan = import::plan(&c, existing);
             let selected = match &plan {
                 Plan::UpToDate { .. } => false,
-                Plan::Update { .. } => !c.is_fork,
-                Plan::New if github => !c.is_fork && c.last_activity.is_some_and(|t| t >= recent),
+                Plan::Update { .. } => true,
+                Plan::New if c.is_others() => false,
+                Plan::New if github => c.last_activity.is_some_and(|t| t >= recent),
                 Plan::New => true,
             };
             ImportRow {
@@ -539,6 +982,11 @@ fn candidate_note(c: &Candidate, github: bool) -> String {
     }
     if c.is_fork {
         parts.push("fork".into());
+    }
+    if c.foreign
+        && let Some(owner) = c.github_owner()
+    {
+        parts.push(format!("{owner}'s repository"));
     }
     parts.join(" · ")
 }
@@ -587,7 +1035,7 @@ impl eframe::App for TrackerApp {
 
         egui::Panel::left("project_list")
             .resizable(true)
-            .default_size(300.0)
+            .default_size(320.0)
             .min_size(200.0)
             .show(ui, |ui| self.project_list(ui, &mut actions));
 
@@ -606,41 +1054,30 @@ impl eframe::App for TrackerApp {
                         id.is_some(),
                         form,
                         errors,
-                        &self.technologies,
-                        &self.skills,
+                        [&self.groups, &self.technologies, &self.skills, &self.labels],
                         &mut actions,
                     ),
                     View::Import(iv) => import_view(ui, iv, &mut actions),
+                    View::Bulk => bulk_view(
+                        ui,
+                        &self.selected_projects,
+                        &mut self.bulk,
+                        &self.groups,
+                        &self.labels,
+                        &self.technologies,
+                        self.from_dupes,
+                        &mut actions,
+                    ),
+                    View::Duplicates(dv) => {
+                        dupes_view(ui, dv, &mut self.dupes_numbered, &mut actions)
+                    }
                 });
         });
 
-        if let Some(id) = self.confirm_archive {
-            let name = self
-                .current
-                .as_ref()
-                .map(|p| p.name.as_str())
-                .unwrap_or("this project");
-            egui::Window::new("Archive project?")
-                .collapsible(false)
-                .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-                .show(&ctx, |ui| {
-                    ui.label(format!(
-                        "Archive \"{name}\"? It will be hidden from the default list. \
-                         Nothing is deleted, and you can change its status back at any time."
-                    ));
-                    ui.horizontal(|ui| {
-                        if ui.button("Archive").clicked() {
-                            actions.push(Action::ConfirmArchive(id));
-                        }
-                        if ui.button("Cancel").clicked() {
-                            actions.push(Action::CancelArchive);
-                        }
-                    });
-                });
-        }
-
+        self.merge_window(&ctx, &mut actions);
+        self.rename_window(&ctx, &mut actions);
         self.status_window(&ctx, &mut actions);
+        self.keyboard(&ctx, &mut actions);
 
         for action in actions {
             self.handle(action);
@@ -678,18 +1115,30 @@ impl TrackerApp {
             {
                 actions.push(Action::ImportGitHub);
             }
-            if self.unset_count > 0
+            let unset = self.unset_count();
+            if unset > 0
                 && self.status_queue.is_none()
                 && ui
                     .add_enabled(
                         !busy,
-                        egui::Button::new(format!("Assign statuses ({})", self.unset_count)),
+                        egui::Button::new(format!("Assign statuses ({unset})")),
                     )
                     .on_hover_text("Go through projects without a status one by one")
                     .on_disabled_hover_text(BUSY_HINT)
                     .clicked()
             {
                 actions.push(Action::AssignStatuses);
+            }
+            if ui
+                .add_enabled(!busy, egui::Button::new("Find duplicates"))
+                .on_hover_text(
+                    "List projects that look like copies of each other (similar names, \
+                     the same repository or folder) so you can compare and merge them",
+                )
+                .on_disabled_hover_text(BUSY_HINT)
+                .clicked()
+            {
+                actions.push(Action::FindDuplicates);
             }
         });
 
@@ -701,23 +1150,10 @@ impl TrackerApp {
                     .hint_text("name or description")
                     .desired_width(160.0),
             );
-
-            ui.label("Status:");
-            egui::ComboBox::from_id_salt("status_filter")
-                .selected_text(self.query.status.map_or("Any", |s| s.label()))
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.query.status, None, "Any");
-                    for s in ProjectStatus::ALL {
-                        ui.selectable_value(&mut self.query.status, Some(s), s.label())
-                            .on_hover_text(s.description());
-                    }
-                });
-            ui.add_enabled(
-                self.query.status.is_none(),
-                egui::Checkbox::new(&mut self.query.include_archived, "Show archived"),
-            );
+            ui.checkbox(&mut self.query.favorites_only, "★ Favorites only");
 
             filter_combo(ui, "Group:", "group_filter", &mut self.query.group, &self.groups);
+            filter_combo(ui, "Label:", "label_filter", &mut self.query.label, &self.labels);
             filter_combo(
                 ui,
                 "Technology:",
@@ -737,13 +1173,55 @@ impl TrackerApp {
             egui::ComboBox::from_id_salt("sort")
                 .selected_text(self.query.sort.label())
                 .show_ui(ui, |ui| {
-                    for s in [SortOrder::LastModified, SortOrder::Name] {
+                    for s in SortOrder::ALL {
                         ui.selectable_value(&mut self.query.sort, s, s.label());
                     }
                 });
 
-            if ui.button("Clear filters").clicked() {
+            if ui
+                .button("Clear filters")
+                .on_hover_text("Reset every filter, including which statuses are shown")
+                .clicked()
+            {
                 actions.push(Action::ClearFilters);
+            }
+        });
+
+        ui.add_space(2.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Show:");
+            for s in ProjectStatus::by_rank() {
+                let shown = self.query.shows(s);
+                let count = self.status_counts.get(&s).copied().unwrap_or(0);
+                let text = RichText::new(format!("{} {count}", s.label()));
+                let button = if shown {
+                    egui::Button::new(text.color(Color32::WHITE)).fill(status_color(s))
+                } else {
+                    egui::Button::new(text.weak().strikethrough())
+                };
+                let resp = ui.add(button).on_hover_text(format!(
+                    "{}\n\nClick to {} {} projects. Right-click to show only them.",
+                    s.description(),
+                    if shown { "hide" } else { "show" },
+                    s.label(),
+                ));
+                if resp.clicked() {
+                    self.query.set_shown(s, !shown);
+                }
+                if resp.secondary_clicked() {
+                    self.query.hidden_statuses = ProjectQuery::only(s).hidden_statuses;
+                }
+            }
+            ui.separator();
+            if ui.small_button("All").on_hover_text("Show every status").clicked() {
+                self.query.hidden_statuses.clear();
+            }
+            if ui
+                .small_button("Default")
+                .on_hover_text("Hide Archived, Abandoned, Tutorial and Experiment projects")
+                .clicked()
+            {
+                self.query.hidden_statuses = ProjectStatus::SHELVED.to_vec();
             }
         });
 
@@ -755,20 +1233,41 @@ impl TrackerApp {
     fn project_list(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            ui.strong(format!("Projects ({})", self.projects.len()));
+            ui.strong(format!("Projects ({})", self.projects.len()))
+                .on_hover_text(
+                    "Click to open a project. Ctrl-click adds or removes one from the \
+                     selection, Shift-click selects a range, Ctrl+A selects all.\n\
+                     With projects selected: 1–8 set their status, ↑/↓ move, Esc clears.",
+                );
+            let picked = self.selection.len();
+            if picked > 1 {
+                ui.weak(format!("· {picked} selected"));
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.checkbox(&mut self.group_by_folder, "Folders")
-                    .on_hover_text("Show projects in a tree by group");
+                egui::ComboBox::from_id_salt("list_layout")
+                    .selected_text(self.layout.label())
+                    .width(80.0)
+                    .show_ui(ui, |ui| {
+                        for l in ListLayout::ALL {
+                            ui.selectable_value(&mut self.layout, l, l.label());
+                        }
+                    });
             });
         });
         ui.separator();
 
-        let selected = match &self.view {
-            View::Detail(id) => Some(*id),
+        let highlight = match &self.view {
             View::Edit { id, .. } => *id,
-            View::Empty | View::Import(_) => None,
+            _ => None,
         };
         let busy = self.is_busy();
+        let mut cx = ListCtx {
+            selection: &self.selection,
+            highlight,
+            actions,
+            order: Vec::new(),
+            scroll_to: self.scroll_to.take(),
+        };
 
         egui::ScrollArea::vertical()
             .auto_shrink(false)
@@ -777,16 +1276,110 @@ impl TrackerApp {
                     ui.weak("No projects match the current filters.");
                 }
                 ui.add_enabled_ui(!busy, |ui| {
-                    if self.group_by_folder {
-                        let tree = GroupTree::build(&self.projects);
-                        show_tree(ui, &tree, "", selected, actions);
-                    } else {
-                        for p in &self.projects {
-                            project_row(ui, p, selected, actions);
+                    // Redundant when the whole list is favorites.
+                    if !self.query.favorites_only {
+                        show_favorites(ui, &self.projects, &mut cx);
+                    }
+                    match self.layout {
+                        ListLayout::Folders => {
+                            let tree = GroupTree::build(&self.projects);
+                            show_tree(ui, &tree, "", &mut cx);
                         }
+                        ListLayout::Labels => {
+                            let sections = build_sections(&self.projects, SectionBy::Label);
+                            show_sections(ui, sections, Some(TagKind::Label), &mut cx);
+                        }
+                        ListLayout::Flat => match self.query.sort {
+                            SortOrder::Status => {
+                                let sections = build_sections(&self.projects, SectionBy::Status);
+                                show_sections(ui, sections, None, &mut cx);
+                            }
+                            SortOrder::Technology => {
+                                let sections =
+                                    build_sections(&self.projects, SectionBy::Technology);
+                                show_sections(ui, sections, Some(TagKind::Technology), &mut cx);
+                            }
+                            _ => {
+                                for p in &self.projects {
+                                    project_row(ui, p, &mut cx, false);
+                                }
+                            }
+                        },
                     }
                 });
             });
+        self.list_order = cx.order;
+    }
+
+    /// Asks before merging the selection into one project.
+    fn merge_window(&self, ctx: &egui::Context, actions: &mut Vec<Action>) {
+        let Some(keeper_id) = self.confirm_merge else {
+            return;
+        };
+        let Some(keeper) = self.selected_projects.iter().find(|p| p.id == keeper_id) else {
+            return;
+        };
+        let others = self.selected_projects.len() - 1;
+        egui::Window::new("Merge projects?")
+            .collapsible(false)
+            .resizable(false)
+            .default_width(420.0)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.label(format!(
+                    "Merge the other {others} selected project(s) into \"{}\"?",
+                    keeper.name
+                ));
+                ui.add_space(4.0);
+                ui.label(format!(
+                    "• \"{}\" keeps its name and status, and gets any fields it's missing \
+                     (folder, repository, group, description, next action, run command) \
+                     plus all technologies, skills and labels of the others.",
+                    keeper.name
+                ));
+                ui.label(format!(
+                    "• The others are set to Archived and labeled \"{DUPLICATE_LABEL}\", so \
+                     you can find them later. Nothing is deleted, on disk or here."
+                ));
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Merge").clicked() {
+                        actions.push(Action::ConfirmMerge(keeper_id));
+                    }
+                    if ui.button("Cancel").clicked() {
+                        actions.push(Action::CancelMerge);
+                    }
+                });
+            });
+    }
+
+    /// List-wide keyboard shortcuts, when nothing else wants the keys.
+    fn keyboard(&self, ctx: &egui::Context, actions: &mut Vec<Action>) {
+        if self.is_busy()
+            || self.status_queue.is_some()
+            || self.confirm_merge.is_some()
+            || self.rename.is_some()
+            || ctx.memory(|m| m.focused().is_some())
+        {
+            return;
+        }
+        let ids: Vec<i64> = self.selection.ids().iter().copied().collect();
+        ctx.input(|i| {
+            if i.modifiers.command && i.key_pressed(egui::Key::A) {
+                actions.push(Action::SelectAll);
+            } else if i.key_pressed(egui::Key::Escape) {
+                actions.push(Action::ClearSelection);
+            } else if i.key_pressed(egui::Key::ArrowDown) {
+                actions.push(Action::MoveSelection(1));
+            } else if i.key_pressed(egui::Key::ArrowUp) {
+                actions.push(Action::MoveSelection(-1));
+            } else if !ids.is_empty()
+                && !i.modifiers.any()
+                && let Some(s) = status_key(i)
+            {
+                actions.push(Action::BulkStatus(ids, s));
+            }
+        });
     }
 
     fn status_window(&self, ctx: &egui::Context, actions: &mut Vec<Action>) {
@@ -800,7 +1393,7 @@ impl TrackerApp {
             .id(egui::Id::new("status_queue"))
             .collapsible(false)
             .resizable(false)
-            .default_width(480.0)
+            .default_width(520.0)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
                 ui.weak(format!("Project {} of {}", q.pos + 1, q.ids.len()));
@@ -838,17 +1431,9 @@ impl TrackerApp {
                     ui.weak(&p.description);
                 }
                 ui.add_space(8.0);
-                ui.horizontal_wrapped(|ui| {
-                    for (i, s) in ProjectStatus::ASSIGNABLE.into_iter().enumerate() {
-                        let button = egui::Button::new(
-                            RichText::new(format!("{} {}", i + 1, s.label())).color(Color32::WHITE),
-                        )
-                        .fill(status_color(s));
-                        if ui.add(button).on_hover_text(s.description()).clicked() {
-                            actions.push(Action::SetStatus(p.id, s));
-                        }
-                    }
-                });
+                if let Some(s) = status_buttons(ui, None) {
+                    actions.push(Action::SetStatus(p.id, s));
+                }
                 ui.horizontal(|ui| {
                     if ui
                         .button("Skip")
@@ -867,29 +1452,88 @@ impl TrackerApp {
                         actions.push(Action::StopStatuses);
                     }
                 });
-                ui.weak("Keys: 1–5 choose a status, S skips.");
+                ui.weak("Keys: 1–8 choose a status, S skips.");
             });
 
         // Keyboard shortcuts, unless the user is typing somewhere.
         if ctx.memory(|m| m.focused().is_none()) {
-            const KEYS: [egui::Key; 5] = [
-                egui::Key::Num1,
-                egui::Key::Num2,
-                egui::Key::Num3,
-                egui::Key::Num4,
-                egui::Key::Num5,
-            ];
             ctx.input(|i| {
-                if let Some((_, s)) = KEYS
-                    .iter()
-                    .zip(ProjectStatus::ASSIGNABLE)
-                    .find(|(k, _)| i.key_pressed(**k))
-                {
+                if let Some(s) = status_key(i) {
                     actions.push(Action::SetStatus(p.id, s));
                 } else if i.key_pressed(egui::Key::S) {
                     actions.push(Action::SkipStatus);
                 }
             });
+        }
+    }
+}
+
+/// The status whose number key (1–8, in [`ProjectStatus::ASSIGNABLE`] order)
+/// was pressed this frame.
+fn status_key(i: &egui::InputState) -> Option<ProjectStatus> {
+    const KEYS: [egui::Key; 8] = [
+        egui::Key::Num1,
+        egui::Key::Num2,
+        egui::Key::Num3,
+        egui::Key::Num4,
+        egui::Key::Num5,
+        egui::Key::Num6,
+        egui::Key::Num7,
+        egui::Key::Num8,
+    ];
+    KEYS.iter()
+        .zip(ProjectStatus::ASSIGNABLE)
+        .find(|(k, _)| i.key_pressed(**k))
+        .map(|(_, s)| s)
+}
+
+/// A row of colored, numbered status buttons. `current` is shown pressed and
+/// disabled. Returns the status clicked, if any.
+fn status_buttons(ui: &mut egui::Ui, current: Option<ProjectStatus>) -> Option<ProjectStatus> {
+    let mut picked = None;
+    ui.horizontal_wrapped(|ui| {
+        for (i, s) in ProjectStatus::ASSIGNABLE.into_iter().enumerate() {
+            let is_current = current == Some(s);
+            let button = egui::Button::new(
+                RichText::new(format!("{} {}", i + 1, s.label())).color(Color32::WHITE),
+            )
+            .fill(status_color(s))
+            .selected(is_current);
+            if ui
+                .add_enabled(!is_current, button)
+                .on_hover_text(format!("{} (key {})", s.description(), i + 1))
+                .clicked()
+            {
+                picked = Some(s);
+            }
+        }
+    });
+    picked
+}
+
+/// What the list's row functions share while drawing one frame.
+struct ListCtx<'a> {
+    selection: &'a Selection,
+    /// The project being edited, if any.
+    highlight: Option<i64>,
+    actions: &'a mut Vec<Action>,
+    /// Ids in drawing order; becomes `TrackerApp::list_order`.
+    order: Vec<i64>,
+    scroll_to: Option<i64>,
+}
+
+impl ListCtx<'_> {
+    fn is_selected(&self, id: i64) -> bool {
+        self.selection.contains(id) || self.highlight == Some(id)
+    }
+
+    /// Who a right-click menu on `id` acts on: the whole selection if `id`
+    /// is part of a multi-selection, otherwise just `id`.
+    fn targets(&self, id: i64) -> Vec<i64> {
+        if self.selection.len() > 1 && self.selection.contains(id) {
+            self.selection.ids().iter().copied().collect()
+        } else {
+            vec![id]
         }
     }
 }
@@ -924,36 +1568,228 @@ impl<'a> GroupTree<'a> {
     }
 }
 
-fn show_tree(
-    ui: &mut egui::Ui,
-    tree: &GroupTree<'_>,
-    path: &str,
-    selected: Option<i64>,
-    actions: &mut Vec<Action>,
-) {
+fn show_tree(ui: &mut egui::Ui, tree: &GroupTree<'_>, path: &str, cx: &mut ListCtx<'_>) {
     for (name, sub) in tree.folders.values() {
         let full = if path.is_empty() {
             name.clone()
         } else {
             format!("{path}/{name}")
         };
-        egui::CollapsingHeader::new(format!("📁 {name} ({})", sub.count()))
+        let header = egui::CollapsingHeader::new(format!("📁 {name} ({})", sub.count()))
             .id_salt(("group", full.to_lowercase()))
             .default_open(true)
-            .show(ui, |ui| show_tree(ui, sub, &full, selected, actions));
+            .show(ui, |ui| show_tree(ui, sub, &full, cx));
+        let actions = &mut *cx.actions;
+        header.header_response.context_menu(|ui| {
+            rename_item(ui, RenameTarget::Group(full.clone()), actions);
+        });
     }
     for p in &tree.projects {
-        project_row(ui, p, selected, actions);
+        project_row(ui, p, cx, false);
     }
 }
 
-fn project_row(ui: &mut egui::Ui, p: &Project, selected: Option<i64>, actions: &mut Vec<Action>) {
+/// Collapsible sections from [`build_sections`]. With `kind`, the headings
+/// are tags of that kind and can be renamed from their right-click menu.
+fn show_sections(
+    ui: &mut egui::Ui,
+    sections: Vec<(String, Vec<&Project>)>,
+    kind: Option<TagKind>,
+    cx: &mut ListCtx<'_>,
+) {
+    for (key, list) in sections {
+        let header = egui::CollapsingHeader::new(format!("{key} ({})", list.len()))
+            .id_salt(("section", key.to_lowercase()))
+            .default_open(true)
+            .show(ui, |ui| {
+                for p in list {
+                    project_row(ui, p, cx, false);
+                }
+            });
+        if let Some(kind) = kind
+            && key != NO_TECH
+            && key != NO_LABEL
+        {
+            let actions = &mut *cx.actions;
+            header.header_response.context_menu(|ui| {
+                rename_item(ui, RenameTarget::Tag(kind, key.clone()), actions);
+            });
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SectionBy {
+    Status,
+    Technology,
+    Label,
+}
+
+/// Split the list under headings: one per status, technology or label. With
+/// technologies and labels a project appears under each of its tags, and
+/// untagged projects come last.
+fn build_sections(projects: &[Project], by: SectionBy) -> Vec<(String, Vec<&Project>)> {
+    let none = match by {
+        SectionBy::Technology => NO_TECH,
+        SectionBy::Label => NO_LABEL,
+        SectionBy::Status => "",
+    };
+    let mut sections: Vec<(String, Vec<&Project>)> = Vec::new();
+    fn add<'a>(sections: &mut Vec<(String, Vec<&'a Project>)>, key: &str, p: &'a Project) {
+        match sections
+            .iter_mut()
+            .find(|(k, _)| k.to_lowercase() == key.to_lowercase())
+        {
+            Some((_, list)) => list.push(p),
+            None => sections.push((key.to_string(), vec![p])),
+        }
+    }
+    for p in projects {
+        let tags = match by {
+            SectionBy::Status => {
+                add(&mut sections, p.status.label(), p);
+                continue;
+            }
+            SectionBy::Technology => &p.technologies,
+            SectionBy::Label => &p.labels,
+        };
+        if tags.is_empty() {
+            add(&mut sections, none, p);
+        }
+        for t in tags {
+            add(&mut sections, t, p);
+        }
+    }
+    if by != SectionBy::Status {
+        sections.sort_by_key(|(k, _)| (k == none, k.to_lowercase()));
+    }
+    if by == SectionBy::Technology {
+        for (_, list) in &mut sections {
+            list.sort_by_key(|p| (p.status.sort_rank(), p.name.to_lowercase()));
+        }
+    }
+    sections
+}
+
+
+/// Favorites pinned above the list, by name so each keeps its place, with a
+/// quick Run button. They also stay in their usual folder or section below.
+fn show_favorites(ui: &mut egui::Ui, projects: &[Project], cx: &mut ListCtx<'_>) {
+    let mut favorites: Vec<&Project> = projects.iter().filter(|p| p.favorite).collect();
+    if favorites.is_empty() {
+        return;
+    }
+    favorites.sort_by_key(|p| p.name.to_lowercase());
+    egui::CollapsingHeader::new(format!("★ Favorites ({})", favorites.len()))
+        .id_salt("favorites")
+        .default_open(true)
+        .show(ui, |ui| {
+            for p in favorites {
+                project_row(ui, p, cx, true);
+            }
+        });
+    ui.separator();
+}
+
+fn favorite_label(p: &Project) -> &'static str {
+    if p.favorite {
+        "★ Remove from favorites"
+    } else {
+        "☆ Add to favorites"
+    }
+}
+
+/// One project in the list. `quick_run` adds a ▶ button when the project can run.
+fn project_row(ui: &mut egui::Ui, p: &Project, cx: &mut ListCtx<'_>, quick_run: bool) {
+    let index = cx.order.len();
+    cx.order.push(p.id);
     ui.horizontal(|ui| {
         status_badge(ui, p.status);
-        if ui.selectable_label(selected == Some(p.id), &p.name).clicked() {
-            actions.push(Action::Select(p.id));
+        let resp = ui.selectable_label(cx.is_selected(p.id), &p.name);
+        if cx.scroll_to == Some(p.id) {
+            resp.scroll_to_me(Some(egui::Align::Center));
+        }
+        if resp.clicked() {
+            let m = ui.input(|i| i.modifiers);
+            cx.actions.push(Action::Click {
+                id: p.id,
+                index,
+                ctrl: m.command,
+                shift: m.shift,
+            });
+        }
+        let targets = cx.targets(p.id);
+        let actions = &mut *cx.actions;
+        resp.context_menu(|ui| {
+            if targets.len() > 1 {
+                ui.weak(format!("{} selected projects", targets.len()));
+            } else {
+                launch_menu(ui, p, actions);
+            }
+            ui.separator();
+            ui.menu_button("Set status", |ui| {
+                for (i, s) in ProjectStatus::ASSIGNABLE.into_iter().enumerate() {
+                    let text = RichText::new(format!("{} {}", i + 1, s.label()))
+                        .color(status_color(s));
+                    if ui.button(text).on_hover_text(s.description()).clicked() {
+                        actions.push(Action::BulkStatus(targets.clone(), s));
+                        ui.close();
+                    }
+                }
+            });
+            if targets.len() > 1 {
+                if ui.button("★ Add all to favorites").clicked() {
+                    actions.push(Action::BulkFavorite(targets.clone(), true));
+                    ui.close();
+                }
+                if ui.button("☆ Remove all from favorites").clicked() {
+                    actions.push(Action::BulkFavorite(targets.clone(), false));
+                    ui.close();
+                }
+            } else if ui.button(favorite_label(p)).clicked() {
+                actions.push(Action::SetFavorite(p.id, !p.favorite));
+                ui.close();
+            }
+        });
+        if p.favorite {
+            ui.colored_label(FAVORITE_COLOR, "★").on_hover_text("Favorite");
+        }
+        if quick_run
+            && let Some(command) = launch::effective_command(p)
+            && launch::project_dir(p).is_ok()
+            && ui
+                .small_button("▶")
+                .on_hover_text(format!("Run `{command}`"))
+                .clicked()
+        {
+            cx.actions.push(Action::Launch(p.id, LaunchKind::Run));
         }
     });
+}
+
+/// Right-click menu on a project in the list.
+fn launch_menu(ui: &mut egui::Ui, p: &Project, actions: &mut Vec<Action>) {
+    let has_dir = launch::project_dir(p).is_ok();
+    let command = launch::effective_command(p);
+    let mut item = |ui: &mut egui::Ui, enabled: bool, label: String, kind: LaunchKind| {
+        if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
+            actions.push(Action::Launch(p.id, kind));
+            ui.close();
+        }
+    };
+    let run_label = match &command {
+        Some(c) => format!("▶ Run  ({c})"),
+        None => "▶ Run".to_string(),
+    };
+    item(ui, has_dir && command.is_some(), run_label, LaunchKind::Run);
+    item(ui, has_dir, "Open folder".into(), LaunchKind::Folder);
+    item(ui, has_dir, "Open in VS Code".into(), LaunchKind::Editor);
+    item(ui, has_dir, "Open terminal".into(), LaunchKind::Terminal);
+    if !has_dir {
+        ui.weak("No local folder on this computer");
+    } else if command.is_none() {
+        ui.weak("No run command set");
+    }
 }
 
 fn filter_combo(
@@ -974,6 +1810,8 @@ fn filter_combo(
         });
 }
 
+const FAVORITE_COLOR: Color32 = Color32::from_rgb(210, 140, 30);
+
 fn status_color(status: ProjectStatus) -> Color32 {
     match status {
         ProjectStatus::Unset => Color32::from_rgb(90, 100, 115),
@@ -982,14 +1820,20 @@ fn status_color(status: ProjectStatus) -> Color32 {
         ProjectStatus::Paused => Color32::from_rgb(210, 140, 30),
         ProjectStatus::Complete => Color32::from_rgb(130, 90, 190),
         ProjectStatus::Archived => Color32::from_rgb(120, 120, 120),
+        ProjectStatus::Abandoned => Color32::from_rgb(160, 70, 60),
+        ProjectStatus::Tutorial => Color32::from_rgb(30, 140, 150),
+        ProjectStatus::Experiment => Color32::from_rgb(175, 80, 145),
     }
 }
 
+/// A fixed-width colored status label, so names line up in the list.
 fn status_badge(ui: &mut egui::Ui, status: ProjectStatus) {
+    // Monospace at a small size. (`.small()` would switch back to the
+    // proportional font, and the padding would no longer line names up.)
     ui.label(
-        RichText::new(format!(" {:<8} ", status.label()))
+        RichText::new(format!(" {:<10} ", status.label()))
             .monospace()
-            .small()
+            .size(10.0)
             .color(Color32::WHITE)
             .background_color(status_color(status)),
     )
@@ -1021,10 +1865,58 @@ fn detail_view(ui: &mut egui::Ui, p: &Project, actions: &mut Vec<Action>) {
         if ui.button("✏ Edit").clicked() {
             actions.push(Action::Edit(p.id));
         }
-        if p.status != ProjectStatus::Archived && ui.button("Archive…").clicked() {
-            actions.push(Action::RequestArchive(p.id));
+        if ui
+            .button(favorite_label(p))
+            .on_hover_text("Favorites are pinned at the top of the project list")
+            .clicked()
+        {
+            actions.push(Action::SetFavorite(p.id, !p.favorite));
         }
     });
+    if let Some(s) = status_buttons(ui, Some(p.status)) {
+        actions.push(Action::BulkStatus(vec![p.id], s));
+    }
+    ui.weak("Keys 1–8 set the status of the selected project; ↑/↓ move through the list.");
+
+    let dir = launch::project_dir(p);
+    let command = launch::effective_command(p);
+    let this_app = dir.as_deref().is_ok_and(launch::is_this_app);
+    ui.horizontal_wrapped(|ui| {
+        let no_dir = match &dir {
+            Ok(_) => String::new(),
+            Err(e) => e.clone(),
+        };
+        let mut button = |ui: &mut egui::Ui, enabled: bool, label: &str, hover: String, kind| {
+            if ui
+                .add_enabled(enabled, egui::Button::new(label))
+                .on_hover_text(hover)
+                .on_disabled_hover_text(if no_dir.is_empty() {
+                    "Set a run command with Edit"
+                } else {
+                    no_dir.as_str()
+                })
+                .clicked()
+            {
+                actions.push(Action::Launch(p.id, kind));
+            }
+        };
+        let ok = dir.is_ok();
+        let run_hover = match &command {
+            Some(c) => format!("Run `{c}` in a new console window"),
+            None => String::new(),
+        };
+        button(ui, ok && command.is_some(), "▶ Run", run_hover, LaunchKind::Run);
+        button(ui, ok, "📂 Open folder", "Show in the file explorer".into(), LaunchKind::Folder);
+        button(ui, ok, "Open in VS Code", "Open the folder with `code`".into(), LaunchKind::Editor);
+        button(ui, ok, "Terminal", "Open a terminal in the folder".into(), LaunchKind::Terminal);
+    });
+    if this_app {
+        ui.weak(
+            "This is the Project Tracker's own source. Run builds it into a separate \
+             target folder so it doesn't clash with the copy you're using now; both \
+             copies share the same database.",
+        );
+    }
     ui.separator();
 
     egui::Grid::new("details")
@@ -1039,13 +1931,15 @@ fn detail_view(ui: &mut egui::Ui, p: &Project, actions: &mut Vec<Action>) {
             ui.strong("Group");
             match &p.group {
                 Some(g) => {
-                    if ui
+                    let r = ui
                         .small_button(g)
-                        .on_hover_text("Show only projects in this group")
-                        .clicked()
-                    {
+                        .on_hover_text("Click to show only this group. Right-click to rename it.");
+                    if r.clicked() {
                         actions.push(Action::FilterByGroup(g.clone()));
                     }
+                    r.context_menu(|ui| {
+                        rename_item(ui, RenameTarget::Group(g.clone()), actions);
+                    });
                 }
                 None => {
                     ui.weak("None");
@@ -1060,12 +1954,26 @@ fn detail_view(ui: &mut egui::Ui, p: &Project, actions: &mut Vec<Action>) {
             };
             ui.end_row();
 
+            ui.strong("Run command");
+            match (&p.run_command, &command) {
+                (Some(c), _) => ui.monospace(c),
+                (None, Some(c)) => ui
+                    .weak(format!("{c}  (suggested)"))
+                    .on_hover_text("Guessed from the technologies. Set your own with Edit."),
+                (None, None) => ui.weak("None"),
+            };
+            ui.end_row();
+
             ui.strong("Technologies");
             tag_chips(ui, &p.technologies, TagKind::Technology, actions);
             ui.end_row();
 
             ui.strong("Skills");
             tag_chips(ui, &p.skills, TagKind::Skill, actions);
+            ui.end_row();
+
+            ui.strong("Labels");
+            tag_chips(ui, &p.labels, TagKind::Label, actions);
             ui.end_row();
 
             ui.strong("Repository");
@@ -1137,13 +2045,16 @@ fn tag_chips(ui: &mut egui::Ui, tags: &[String], kind: TagKind, actions: &mut Ve
     }
     ui.horizontal_wrapped(|ui| {
         for tag in tags {
-            if ui
-                .small_button(tag)
-                .on_hover_text("Show only projects with this tag")
-                .clicked()
-            {
+            let r = ui.small_button(tag).on_hover_text(format!(
+                "Click to show only projects with this {0}. Right-click to rename the {0}.",
+                kind.label().to_lowercase()
+            ));
+            if r.clicked() {
                 actions.push(Action::FilterByTag(kind, tag.clone()));
             }
+            r.context_menu(|ui| {
+                rename_item(ui, RenameTarget::Tag(kind, tag.clone()), actions);
+            });
         }
     });
 }
@@ -1153,8 +2064,7 @@ fn edit_view(
     existing: bool,
     form: &mut ProjectForm,
     errors: &[String],
-    known_technologies: &[String],
-    known_skills: &[String],
+    [known_groups, known_technologies, known_skills, known_labels]: [&[String]; 4],
     actions: &mut Vec<Action>,
 ) {
     ui.heading(if existing {
@@ -1185,10 +2095,14 @@ fn edit_view(
             ui.end_row();
 
             ui.strong("Group");
-            ui.add(
-                egui::TextEdit::singleline(&mut form.group)
-                    .hint_text("e.g. Rust/Tinkering Projects")
-                    .desired_width(400.0),
+            suggest_field(
+                ui,
+                "edit_group",
+                &mut form.group,
+                known_groups,
+                SuggestMode::Whole,
+                "e.g. Rust/Tinkering Projects",
+                400.0,
             );
             ui.end_row();
 
@@ -1218,12 +2132,33 @@ fn edit_view(
             );
             ui.end_row();
 
+            ui.strong("Labels")
+                .on_hover_text("Any collections you like. A project can have many labels.");
+            tag_input(ui, &mut form.labels, "e.g. game jam, tools", known_labels);
+            ui.end_row();
+
             ui.strong("Next action");
             ui.add(
                 egui::TextEdit::singleline(&mut form.next_action)
                     .hint_text("What should happen next?")
                     .desired_width(400.0),
             );
+            ui.end_row();
+
+            ui.strong("Run command");
+            let techs = parse_tags(&form.technologies).unwrap_or_default();
+            let hint = launch::suggested_command(&techs)
+                .map(|c| format!("{c}  (suggested if left empty)"))
+                .unwrap_or_else(|| "e.g. cargo run".to_string());
+            ui.vertical(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut form.run_command)
+                        .hint_text(hint)
+                        .font(egui::TextStyle::Monospace)
+                        .desired_width(400.0),
+                );
+                ui.weak("Runs in the local directory, in a new console window.");
+            });
             ui.end_row();
 
             ui.strong("Repository URL");
@@ -1275,39 +2210,10 @@ fn edit_view(
     });
 }
 
-/// Comma-separated tag field, plus buttons for existing tags not yet used.
+/// Comma-separated tag field that suggests existing tags as you type (all
+/// unused ones as soon as it has focus).
 fn tag_input(ui: &mut egui::Ui, text: &mut String, hint: &str, known: &[String]) {
-    ui.vertical(|ui| {
-        ui.add(
-            egui::TextEdit::singleline(text)
-                .hint_text(hint)
-                .desired_width(400.0),
-        );
-        let current: Vec<String> = parse_tags(text)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|t| t.to_lowercase())
-            .collect();
-        let unused: Vec<&String> = known
-            .iter()
-            .filter(|k| !current.contains(&k.to_lowercase()))
-            .collect();
-        if !unused.is_empty() {
-            ui.horizontal_wrapped(|ui| {
-                ui.weak("Add:");
-                for tag in unused {
-                    if ui.small_button(tag.as_str()).clicked() {
-                        let trimmed = text.trim_end().trim_end_matches(',').trim_end();
-                        *text = if trimmed.is_empty() {
-                            tag.clone()
-                        } else {
-                            format!("{trimmed}, {tag}")
-                        };
-                    }
-                }
-            });
-        }
-    });
+    suggest_field(ui, ("tag_input", hint), text, known, SuggestMode::List, hint, 400.0);
 }
 
 fn import_view(ui: &mut egui::Ui, iv: &mut ImportView, actions: &mut Vec<Action>) {
@@ -1389,26 +2295,43 @@ fn import_view(ui: &mut egui::Ui, iv: &mut ImportView, actions: &mut Vec<Action>
             actions.push(Action::CancelImport);
         }
         ui.separator();
-        let mut set_all = None;
+        // Some(Some(x)): set every row to x; Some(None): select only your own work.
+        let mut set_all: Option<Option<bool>> = None;
+        if ui
+            .button("Select all mine")
+            .on_hover_text(
+                "Select every repository that isn't a fork or someone else's, \
+                 and deselect the rest",
+            )
+            .clicked()
+        {
+            set_all = Some(None);
+        }
         if ui.button("Select all").clicked() {
-            set_all = Some(true);
+            set_all = Some(Some(true));
         }
         if ui.button("Select none").clicked() {
-            set_all = Some(false);
+            set_all = Some(Some(false));
         }
         if let Some(value) = set_all {
             for i in 0..iv.rows.len() {
                 if iv.is_visible(&iv.rows[i]) && !matches!(iv.rows[i].plan, Plan::UpToDate { .. }) {
-                    iv.rows[i].selected = value;
+                    let row = &mut iv.rows[i];
+                    row.selected = value.unwrap_or(!row.candidate.is_others());
                 }
             }
         }
         ui.separator();
-        if github {
-            ui.checkbox(&mut iv.show_forks, "Show forks");
-        }
+        let others = iv.rows.iter().filter(|r| r.candidate.is_others()).count();
+        ui.checkbox(
+            &mut iv.show_others,
+            format!("Show forks and others' repos ({others})"),
+        );
         ui.checkbox(&mut iv.show_tracked, "Show up-to-date");
     });
+    if let Some(note) = &iv.note {
+        ui.colored_label(ui.visuals().warn_fg_color, note);
+    }
     ui.weak(
         "New projects start with status Unset, and you'll be asked to choose each one's status \
          afterwards (or skip). For projects you already track, only empty fields are filled in \
@@ -1416,7 +2339,7 @@ fn import_view(ui: &mut egui::Ui, iv: &mut ImportView, actions: &mut Vec<Action>
     );
     ui.add_space(4.0);
 
-    let (show_forks, show_tracked) = (iv.show_forks, iv.show_tracked);
+    let (show_others, show_tracked) = (iv.show_others, iv.show_tracked);
     egui::Grid::new("import_rows")
         .num_columns(5)
         .striped(true)
@@ -1430,7 +2353,7 @@ fn import_view(ui: &mut egui::Ui, iv: &mut ImportView, actions: &mut Vec<Action>
             ui.end_row();
 
             for row in iv.rows.iter_mut() {
-                if (!show_forks && row.candidate.is_fork)
+                if (!show_others && row.candidate.is_others())
                     || (!show_tracked && matches!(row.plan, Plan::UpToDate { .. }))
                 {
                     continue;
@@ -1443,6 +2366,11 @@ fn import_view(ui: &mut egui::Ui, iv: &mut ImportView, actions: &mut Vec<Action>
                     ui.label(&c.name);
                     if c.is_fork {
                         ui.weak("fork");
+                    }
+                    if c.foreign {
+                        let owner = c.github_owner().unwrap_or_default();
+                        ui.weak(format!("{owner}'s"))
+                            .on_hover_text(format!("A copy of {owner}'s repository"));
                     }
                     if c.archived_upstream {
                         ui.weak("archived");
@@ -1480,4 +2408,521 @@ fn import_view(ui: &mut egui::Ui, iv: &mut ImportView, actions: &mut Vec<Action>
                 ui.end_row();
             }
         });
+}
+
+/// Several projects selected: change them together, and compare them side by
+/// side (e.g. to pick which copy of a duplicate to keep).
+#[allow(clippy::too_many_arguments)]
+fn bulk_view(
+    ui: &mut egui::Ui,
+    projects: &[Project],
+    form: &mut BulkForm,
+    known_groups: &[String],
+    known_labels: &[String],
+    known_technologies: &[String],
+    from_dupes: bool,
+    actions: &mut Vec<Action>,
+) {
+    let ids: Vec<i64> = projects.iter().map(|p| p.id).collect();
+    ui.horizontal(|ui| {
+        ui.heading(format!("{} projects selected", projects.len()));
+        if from_dupes && ui.button("◀ Back to duplicates").clicked() {
+            actions.push(Action::FindDuplicates);
+        }
+        if ui.button("Clear selection").on_hover_text("Esc").clicked() {
+            actions.push(Action::ClearSelection);
+        }
+    });
+    ui.weak("Changes here apply to every selected project.");
+    ui.separator();
+
+    egui::Grid::new("bulk_actions")
+        .num_columns(2)
+        .spacing([16.0, 10.0])
+        .show(ui, |ui| {
+            ui.strong("Status");
+            ui.vertical(|ui| {
+                if let Some(s) = status_buttons(ui, None) {
+                    actions.push(Action::BulkStatus(ids.clone(), s));
+                }
+            });
+            ui.end_row();
+
+            ui.strong("Favorites");
+            ui.horizontal(|ui| {
+                if ui.button("★ Add all").clicked() {
+                    actions.push(Action::BulkFavorite(ids.clone(), true));
+                }
+                if ui.button("☆ Remove all").clicked() {
+                    actions.push(Action::BulkFavorite(ids.clone(), false));
+                }
+            });
+            ui.end_row();
+
+            ui.strong("Group").on_hover_text(
+                "The folder-style group (one per project). Labels below let a \
+                 project be in several collections at once.",
+            );
+            ui.horizontal_wrapped(|ui| {
+                suggest_field(
+                    ui,
+                    "bulk_group",
+                    &mut form.group,
+                    known_groups,
+                    SuggestMode::Whole,
+                    "e.g. Learning/Tutorials",
+                    260.0,
+                );
+                let group = normalize_group(&form.group);
+                if ui
+                    .add_enabled(group.is_some(), egui::Button::new("Move to group"))
+                    .clicked()
+                {
+                    actions.push(Action::BulkGroup(ids.clone(), group));
+                }
+                if ui.button("Remove from group").clicked() {
+                    actions.push(Action::BulkGroup(ids.clone(), None));
+                }
+            });
+            ui.end_row();
+
+            ui.strong("Labels");
+            bulk_tag_row(ui, TagKind::Label, &mut form.label, known_labels, &ids, actions);
+            ui.end_row();
+
+            ui.strong("Technologies");
+            bulk_tag_row(
+                ui,
+                TagKind::Technology,
+                &mut form.technology,
+                known_technologies,
+                &ids,
+                actions,
+            );
+            ui.end_row();
+        });
+
+    ui.add_space(8.0);
+    ui.separator();
+    ui.strong("Side by side");
+    ui.weak(
+        "Looking for duplicates? \"Keep\" merges the others into that project: it fills in \
+         what it's missing, and the others are archived (never deleted).",
+    );
+    ui.add_space(4.0);
+    egui::ScrollArea::horizontal().show(ui, |ui| {
+        egui::Grid::new("bulk_compare")
+            .num_columns(9)
+            .striped(true)
+            .spacing([12.0, 6.0])
+            .show(ui, |ui| {
+                for h in [
+                    "", "Name", "Status", "Group", "Labels", "Technologies", "Modified",
+                    "Folder", "Repository",
+                ] {
+                    ui.strong(h);
+                }
+                ui.end_row();
+                for p in projects {
+                    if ui
+                        .small_button("Keep")
+                        .on_hover_text(format!("Merge the others into \"{}\"…", p.name))
+                        .clicked()
+                    {
+                        actions.push(Action::RequestMerge(p.id));
+                    }
+                    ui.horizontal(|ui| {
+                        if ui.link(&p.name).on_hover_text("Open this project").clicked() {
+                            actions.push(Action::Select(p.id));
+                        }
+                        if p.favorite {
+                            ui.colored_label(FAVORITE_COLOR, "★");
+                        }
+                    });
+                    status_badge(ui, p.status);
+                    ui.label(p.group.as_deref().unwrap_or("—"));
+                    ui.label(join_or_dash(&p.labels));
+                    ui.label(join_or_dash(&p.technologies));
+                    ui.label(ago(p.updated_at)).on_hover_text(when(p.updated_at));
+                    match &p.local_dir {
+                        Some(d) if Path::new(d).is_dir() => ui.label(d),
+                        Some(d) => ui
+                            .colored_label(ui.visuals().warn_fg_color, d)
+                            .on_hover_text("Not found on this computer"),
+                        None => ui.weak("—"),
+                    };
+                    match &p.repo_url {
+                        Some(u) => ui.hyperlink_to(u.trim_start_matches("https://"), u),
+                        None => ui.weak("—"),
+                    };
+                    ui.end_row();
+                }
+            });
+    });
+}
+
+fn join_or_dash(items: &[String]) -> String {
+    if items.is_empty() {
+        "—".into()
+    } else {
+        items.join(", ")
+    }
+}
+
+/// Text field plus Add / Remove for one kind of tag, applied to `ids`.
+/// Accepts several comma-separated tags.
+fn bulk_tag_row(
+    ui: &mut egui::Ui,
+    kind: TagKind,
+    text: &mut String,
+    known: &[String],
+    ids: &[i64],
+    actions: &mut Vec<Action>,
+) {
+    ui.horizontal_wrapped(|ui| {
+        let hint = match kind {
+            TagKind::Label => "e.g. game jam, maybe duplicate",
+            _ => "e.g. Godot",
+        };
+        suggest_field(
+            ui,
+            ("bulk_tag", kind.as_str()),
+            text,
+            known,
+            SuggestMode::List,
+            hint,
+            260.0,
+        );
+        let parsed = parse_tags(text);
+        let tags = parsed.clone().unwrap_or_default();
+        let ok = !tags.is_empty();
+        if ui.add_enabled(ok, egui::Button::new("Add")).clicked() {
+            actions.push(Action::BulkTag(ids.to_vec(), kind, tags.clone(), true));
+        }
+        if ui.add_enabled(ok, egui::Button::new("Remove")).clicked() {
+            actions.push(Action::BulkTag(ids.to_vec(), kind, tags, false));
+        }
+        if let Err(e) = parsed {
+            ui.colored_label(ui.visuals().warn_fg_color, e);
+        }
+    });
+}
+
+fn dupes_view(
+    ui: &mut egui::Ui,
+    dv: &DupesView,
+    numbered: &mut bool,
+    actions: &mut Vec<Action>,
+) {
+    ui.heading("Possible duplicates");
+    ui.weak(
+        "Projects with similar names (ignoring case, punctuation and endings like \"old\", \
+         \"copy\" or \"v2\"), the same repository, or the same folder. Every status is \
+         included, whatever the list filter shows. Compare a group to merge copies or set \
+         their statuses.",
+    );
+    if ui
+        .checkbox(numbered, "Count numbered versions as copies (game, game2, game-3)")
+        .changed()
+    {
+        actions.push(Action::FindDuplicates);
+    }
+    ui.separator();
+    if dv.groups.is_empty() {
+        ui.label("No likely duplicates found.");
+        return;
+    }
+    ui.label(format!("{} group(s) found.", dv.groups.len()));
+    ui.add_space(4.0);
+    for (i, g) in dv.groups.iter().enumerate() {
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                if ui.button("Compare and merge…").clicked() {
+                    actions.push(Action::SelectIds(g.ids.clone()));
+                }
+                ui.weak(g.reasons.join(", "));
+            });
+            egui::Grid::new(("dupe_group", i))
+                .num_columns(4)
+                .spacing([12.0, 2.0])
+                .show(ui, |ui| {
+                    for id in &g.ids {
+                        let Some(p) = dv.projects.get(id) else {
+                            continue;
+                        };
+                        status_badge(ui, p.status);
+                        if ui.link(&p.name).clicked() {
+                            actions.push(Action::Select(p.id));
+                        }
+                        ui.weak(p.group.as_deref().unwrap_or("—"));
+                        ui.weak(ago(p.updated_at)).on_hover_text(when(p.updated_at));
+                        ui.end_row();
+                    }
+                });
+        });
+    }
+}
+
+/// Dropdown state of one [`suggest_field`], kept in egui's memory.
+#[derive(Clone, Default)]
+struct SuggestState {
+    open: bool,
+    /// The suggestion chosen with the arrow keys.
+    highlight: Option<usize>,
+    /// The pointer was over the dropdown last frame. Clicking it takes focus
+    /// from the text field, so the dropdown must stay up for that click.
+    hovered: bool,
+}
+
+/// A single-line text field that drops down matching `options` while you
+/// type. ↑/↓ pick one, Enter or Tab accepts it, Esc closes the list, or
+/// click one. See [`suggestions`] for what matches.
+fn suggest_field(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
+    text: &mut String,
+    options: &[String],
+    mode: SuggestMode,
+    hint: &str,
+    width: f32,
+) -> egui::Response {
+    let id = ui.make_persistent_id(id_salt);
+    let popup_id = id.with("suggest");
+    let mut state: SuggestState = ui.data(|d| d.get_temp(popup_id)).unwrap_or_default();
+    let matches = suggestions(text, options, mode);
+    let focused = ui.memory(|m| m.has_focus(id));
+    let mut accept: Option<String> = None;
+
+    // Keys are taken before the text field sees them.
+    if focused && state.open && !matches.is_empty() {
+        ui.input_mut(|i| {
+            let n = matches.len();
+            if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) {
+                state.highlight = Some(state.highlight.map_or(0, |h| (h + 1).min(n - 1)));
+            }
+            if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) {
+                state.highlight = state.highlight.and_then(|h| h.checked_sub(1));
+            }
+            if let Some(h) = state.highlight.filter(|h| *h < n)
+                && (i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
+                    || i.consume_key(egui::Modifiers::NONE, egui::Key::Tab))
+            {
+                accept = Some(matches[h].clone());
+            }
+            if i.consume_key(egui::Modifiers::NONE, egui::Key::Escape) {
+                state.open = false;
+            }
+        });
+    }
+
+    let resp = ui.add(
+        egui::TextEdit::singleline(text)
+            .id(id)
+            .hint_text(hint)
+            .desired_width(width),
+    );
+    if resp.gained_focus() || resp.changed() {
+        state.open = true;
+        state.highlight = None;
+    }
+
+    let show = state.open && (resp.has_focus() || state.hovered) && !matches.is_empty();
+    state.hovered = false;
+    if show && accept.is_none() {
+        let area = egui::Area::new(popup_id)
+            .order(egui::Order::Foreground)
+            .fixed_pos(resp.rect.left_bottom())
+            .show(ui.ctx(), |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.set_min_width(resp.rect.width() - 12.0);
+                    egui::ScrollArea::vertical()
+                        .max_height(220.0)
+                        .show(ui, |ui| {
+                            for (i, m) in matches.iter().enumerate() {
+                                let r = ui.selectable_label(state.highlight == Some(i), m);
+                                if state.highlight == Some(i) {
+                                    r.scroll_to_me(None);
+                                }
+                                if r.clicked() {
+                                    accept = Some(m.clone());
+                                }
+                            }
+                        });
+                });
+            });
+        state.hovered = ui
+            .ctx()
+            .pointer_latest_pos()
+            .is_some_and(|p| area.response.rect.contains(p));
+    }
+
+    if let Some(choice) = accept {
+        *text = apply_suggestion(text, &choice, mode);
+        state.highlight = None;
+        state.hovered = false;
+        // A list keeps going (the next tag); a single value is done.
+        state.open = mode == SuggestMode::List;
+        ui.memory_mut(|m| m.request_focus(id));
+        if let Some(mut te) = egui::text_edit::TextEditState::load(ui.ctx(), id) {
+            let end = egui::text::CCursor::new(text.chars().count());
+            te.cursor
+                .set_char_range(Some(egui::text::CCursorRange::one(end)));
+            te.store(ui.ctx(), id);
+        }
+    }
+    ui.data_mut(|d| d.insert_temp(popup_id, state));
+    resp
+}
+
+impl TrackerApp {
+    /// Apply the rename dialog. Errors stay in the dialog so the text isn't lost.
+    fn rename(&mut self) {
+        let Some(dlg) = &self.rename else {
+            return;
+        };
+        let (target, text) = (dlg.target.clone(), dlg.text.clone());
+        let result = match &target {
+            RenameTarget::Group(old) => match normalize_group(&text) {
+                None => Err("Enter a group name.".to_string()),
+                Some(new) if new.chars().count() > MAX_NAME_LEN => Err(format!(
+                    "A group can be at most {MAX_NAME_LEN} characters."
+                )),
+                Some(new) => self
+                    .db
+                    .rename_group(old, &new)
+                    .map(|n| (new, n))
+                    .map_err(|e| format!("Could not rename: {e}")),
+            },
+            RenameTarget::Tag(kind, old) => match parse_tags(&text) {
+                Err(e) => Err(e),
+                Ok(tags) if tags.len() != 1 => Err("Enter one name, without commas.".to_string()),
+                Ok(mut tags) => {
+                    let new = tags.remove(0);
+                    self.db
+                        .rename_tag(*kind, old, &new)
+                        .map(|n| (new, n))
+                        .map_err(|e| format!("Could not rename: {e}"))
+                }
+            },
+        };
+        let (new, n) = match result {
+            Ok(r) => r,
+            Err(e) => {
+                if let Some(dlg) = &mut self.rename {
+                    dlg.error = Some(e);
+                }
+                return;
+            }
+        };
+        self.rename = None;
+        // Keep a filter on the old name pointing at the same projects.
+        match &target {
+            RenameTarget::Group(old) => {
+                if let Some(g) = &self.query.group {
+                    let lower = g.to_lowercase();
+                    let old_lower = old.to_lowercase();
+                    if lower == old_lower || lower.starts_with(&format!("{old_lower}/")) {
+                        let rest = g.get(old.len()..).unwrap_or("");
+                        self.query.group = Some(format!("{new}{rest}"));
+                    }
+                }
+                self.info(format!(
+                    "Renamed group \"{old}\" to \"{new}\" ({n} project(s) moved)."
+                ));
+            }
+            RenameTarget::Tag(kind, old) => {
+                let filter = self.query.tag_filter_mut(*kind);
+                if filter.as_deref().is_some_and(|f| f.eq_ignore_ascii_case(old)) {
+                    *filter = Some(new.clone());
+                }
+                self.info(format!(
+                    "Renamed {} \"{old}\" to \"{new}\" on {n} project(s).",
+                    kind.label().to_lowercase()
+                ));
+            }
+        }
+        self.reload();
+    }
+
+    fn rename_window(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
+        let Some(dlg) = &mut self.rename else {
+            return;
+        };
+        let (title, explain, options): (String, String, &[String]) = match &dlg.target {
+            RenameTarget::Group(g) => (
+                "Rename group".into(),
+                format!(
+                    "Every project in \"{g}\", and in the groups inside it, moves to the \
+                     new name. Pick an existing group to merge the two."
+                ),
+                &self.groups,
+            ),
+            RenameTarget::Tag(kind, t) => {
+                let noun = kind.label().to_lowercase();
+                (
+                    format!("Rename {noun}"),
+                    format!(
+                        "Renames the {noun} \"{t}\" on every project that has it. Pick an \
+                         existing {noun} to merge the two."
+                    ),
+                    match kind {
+                        TagKind::Technology => &self.technologies,
+                        TagKind::Skill => &self.skills,
+                        TagKind::Label => &self.labels,
+                    },
+                )
+            }
+        };
+        egui::Window::new(title)
+            .id(egui::Id::new("rename_dialog"))
+            .collapsible(false)
+            .resizable(false)
+            .default_width(420.0)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, -80.0])
+            .show(ctx, |ui| {
+                ui.label(explain);
+                ui.add_space(4.0);
+                let resp = suggest_field(
+                    ui,
+                    "rename_text",
+                    &mut dlg.text,
+                    options,
+                    SuggestMode::Whole,
+                    "new name",
+                    380.0,
+                );
+                if dlg.focus {
+                    resp.request_focus();
+                    dlg.focus = false;
+                }
+                if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    actions.push(Action::ConfirmRename);
+                }
+                if let Some(e) = &dlg.error {
+                    ui.colored_label(ui.visuals().error_fg_color, e);
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Rename").clicked() {
+                        actions.push(Action::ConfirmRename);
+                    }
+                    if ui.button("Cancel").clicked() {
+                        actions.push(Action::CancelRename);
+                    }
+                });
+            });
+    }
+}
+
+/// "Rename…" entry for a right-click menu.
+fn rename_item(ui: &mut egui::Ui, target: RenameTarget, actions: &mut Vec<Action>) {
+    let label = match &target {
+        RenameTarget::Group(_) => "Rename group…".to_string(),
+        RenameTarget::Tag(kind, _) => format!("Rename {}…", kind.label().to_lowercase()),
+    };
+    if ui.button(label).clicked() {
+        actions.push(Action::StartRename(target));
+        ui.close();
+    }
 }

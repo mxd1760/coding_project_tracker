@@ -8,18 +8,36 @@ It is a native GUI built with Rust and [egui/eframe](https://github.com/emilk/eg
 
 ## Features
 
-- **Projects** have a name, description, status, group, technologies, skills, next action, repository URL, local directory, and created/last-modified timestamps.
-- **Status lifecycle:** Planned, Active, Paused, Complete, Archived, plus **Unset** for projects whose status hasn't been chosen yet. Each status has a colored badge and a short description.
-- **Groups** are folder-style paths such as `Rust/Tinkering Projects`. With **Folders** ticked, the project list is a collapsible tree like a file explorer. You can filter by a group, which includes any groups nested inside it, either from the toolbar or by clicking the group in a project's details.
+- **Projects** have a name, description, status, group, technologies, skills, next action, run command, repository URL, local directory, and created/last-modified timestamps.
+- **Launch projects** from the detail view, or by right-clicking a project in the list:
+  - **▶ Run** runs the project's run command in its local directory, in a new console window that stays open so you can read the output. If no run command is set, one is suggested from the technologies, for example `cargo run` for Rust, opening `project.godot` for Godot, `go run .`, `dotnet run` or `npm start`.
+  - **📂 Open folder**, **Open in VS Code** (this needs the `code` command on PATH), and **Terminal** (Windows Terminal if it's installed, otherwise cmd).
+  - **Running the tracker from itself:** when a project's folder is the tracker's own source, Run builds into `target/hub-launch` (or `target/hub-launch-alt`) instead of `target/debug`. On Windows the running exe is locked, so a normal `cargo run` would fail with "Access is denied". Both copies use the same database.
+- **Statuses:** Planned, Active, Paused, Complete, plus four for projects you've put away: **Archived** (no longer maintained), **Abandoned** (stopped for good), **Tutorial** (followed a tutorial, course or book) and **Experiment** (a test or throwaway prototype). **Unset** is for projects whose status hasn't been chosen yet. Each status has a colored badge and a short description. Set a status with the numbered buttons in the detail view, by right-clicking a project, or by pressing **1–8** with projects selected.
+- **Show or hide statuses:** the **Show:** row under the toolbar has a chip per status with its project count. Click a chip to show or hide that status, or right-click it to show only that status. **All** shows everything, and **Default** hides the four put-away statuses again, which is how the list starts.
+- **Favorites** are for programs you use regularly. Add or remove one with the star button in the detail view, or by right-clicking a project in the list. Favorites are pinned in a section at the top of the list, with a **▶** button to run them straight away, and they also stay in their usual place below. Being a favorite is separate from status, so a Complete project can be one too. The pinned section follows the current filters.
+- **Groups** are folder-style paths such as `Rust/Tinkering Projects`, one per project. In the **Folders** layout, the project list is a collapsible tree like a file explorer. You can filter by a group, which includes any groups nested inside it, either from the toolbar or by clicking the group in a project's details.
+- **Labels** are your own collections, such as "game jam", "portfolio" or "maybe duplicate". A project can have any number of them, so it can be in several collections at once alongside its folder group. Add labels in the edit form or in bulk (see below), filter by one from the toolbar, or switch the list to the **Labels** layout to see one section per label.
+- **Select several projects** in the list like in a file explorer: **Ctrl-click** adds or removes one, **Shift-click** selects a range, **Ctrl+A** selects everything listed, **↑/↓** move the selection, and **Esc** clears it. With two or more selected, the main view changes to a bulk panel:
+  - set the status of all of them
+  - add them to or remove them from favorites
+  - move them to a group, or take them out of their group
+  - add or remove labels and technologies
+  - compare them side by side: status, group, labels, technologies, last modified, folder and repository
+- **Find duplicates** lists groups of projects that look like copies of each other. These are projects with similar names (ignoring case, punctuation and endings like "old", "copy" or "v2"; by default numbered versions such as "game2" count too), the same repository, or the same local folder. **Compare and merge…** selects a group and opens the side-by-side view. There, **Keep** merges the others into the chosen project. It gains any fields it's missing and all of their technologies, skills and labels. The others are set to Archived and labeled `duplicate`, so they disappear from the duplicate list but nothing is deleted.
+- **Rename** a group, label, technology or skill everywhere at once, for example to fix a typo. Right-click a folder in the tree, a heading in the Labels layout (or the technology headings in Flat), or a group or tag in a project's details, and choose **Rename…**. Renaming a group also renames the groups inside it. Renaming to a name that already exists merges the two.
+- **Suggestions while typing:** group and tag fields (in the edit form, the bulk panel and the rename dialog) drop down the existing names that match what you've typed. Matches that start with your text come first. **↑/↓** pick one, **Enter** or **Tab** accepts it, and **Esc** closes the list, or you can click one. In tag lists the dropdown completes the entry you're typing and leaves out tags already in the list. With an empty entry it shows every tag you haven't used yet.
 - **Create and edit** projects in a form. Validation reports every problem at once: the name is required (200 characters at most), the repository URL must be `http(s)://` with a host, and each tag can be 60 characters at most.
-- **Tags:** technologies and skills are entered as comma-separated lists. Duplicates are removed without regard to case, and whitespace is tidied. The form offers one-click buttons for tags that other projects already use. A tag that no project uses any more is deleted.
-- **Archive instead of delete:** after a confirmation dialog, archiving sets the status to Archived and hides the project from the default list. Nothing is deleted, and you can un-archive a project by editing its status.
+- **Tags:** technologies, skills and labels are entered as comma-separated lists. Duplicates are removed without regard to case, and whitespace is tidied. A tag that no project uses any more is deleted.
+- **Archive instead of delete:** there is no delete. Putting a project away (Archived, Abandoned, Tutorial or Experiment) hides it from the default list, and you can bring it back by changing its status.
 - **Search, filter and sort** using the toolbar:
   - text search on name and description (case-insensitive, and `%` and `_` match literally)
-  - filter by status, or show or hide archived projects
-  - filter by group, by one technology, and/or by one skill. Clicking a tag chip in the detail view applies that filter.
-  - sort by last modified (the default) or by name
+  - show or hide each status, or show favorites only
+  - filter by group, by one label, by one technology, and/or by one skill. Clicking a tag chip in the detail view applies that filter.
+  - sort by **status** (the default: Active first, then Planned, Paused, Unset, Complete, Experiment, Tutorial, Abandoned, Archived), last modified, name, or **technology**
+  - The list has three layouts: **Folders** (a tree; the sort applies inside each folder), **Labels** (one section per label), and **Flat**. In Flat, the status and technology sorts split the list under headings. Under a technology or label heading, a project with several appears under each one.
 - **Detail view:** the repository link opens in the browser. The local directory has a "Copy" button and shows a warning if the folder doesn't exist on this computer.
+- **Icon:** the app icon is drawn in code. It's used for the window and is also embedded in the Windows `.exe` at build time, so Explorer and desktop shortcuts show it.
 - **Status bar:** shows the result of the last action or error, or else the database path.
 
 ## Importing projects
@@ -35,6 +53,8 @@ Pick a folder, and the app searches it and its subfolders (up to 12 levels deep)
 - **technologies:** guessed from well-known files, for example `Cargo.toml` means Rust, `project.godot` means Godot, and `package.json` means JavaScript.
 - **description:** the first paragraph of the README, if there is one
 - **last activity:** when git last touched the repository (commit, checkout, pull, and so on). This is only shown to help you choose a status.
+
+If the GitHub CLI is signed in, the scan also checks each GitHub remote against your account. Repos owned by someone else are marked as **someone else's**, for example a clone of another person's project, and repos that are forks on GitHub are marked as **forks**.
 
 The scan reads `.git` files directly and doesn't run `git`. It skips hidden folders, `node_modules`, `target`, `venv` and `__pycache__`, and it doesn't follow symlinks or junctions. It doesn't look inside a repository once it has found one, so submodules and nested repos are not listed separately. The scan runs in the background and shows live progress. The first scan of a large tree on a slow drive can take a few minutes; later scans are much faster.
 
@@ -52,10 +72,13 @@ Nothing is saved until you review the list and click **Import N selected**. Each
 
 Which rows are pre-checked:
 
-- **Folder scan:** everything that is new or adds information.
-- **GitHub:** non-forks that either match a tracked project or were pushed in the last year. Forks are listed but not pre-checked, and you can hide them.
+- every repo that adds information to a project you already track
+- new repos that are your own work. For GitHub, that means repos pushed in the last year.
+- Forks and other people's repos are listed but not pre-checked.
 
-After an import, a **Choose a status** dialog goes through each new project one by one. It shows the project's folder, repository and last activity, and you pick a status by clicking or by pressing **1–5**. **Skip** (or **S**) leaves the project Unset. **Stop asking** ends the dialog, and **Assign statuses (N)** in the toolbar picks up the remaining Unset projects later.
+**Select all mine** checks every repo that isn't a fork or someone else's and unchecks the rest, so it imports all your own work in one click. **Show forks and others' repos** hides or shows the rest.
+
+After an import, a **Choose a status** dialog goes through each new project one by one. It shows the project's folder, repository and last activity, and you pick a status by clicking or by pressing **1–8**. **Skip** (or **S**) leaves the project Unset. **Stop asking** ends the dialog, and **Assign statuses (N)** in the toolbar picks up the remaining Unset projects later.
 
 A typical first run: import your code folder, which gives local projects and their groups, then import from GitHub. GitHub then fills in descriptions for the clones it recognizes and offers to add the repos you don't have locally.
 
@@ -66,10 +89,10 @@ You need a recent stable Rust toolchain, because the crate uses edition 2024.
 ```sh
 cargo run            # debug build (a console window also appears)
 cargo run --release  # release build (no console window on Windows)
-cargo test           # library tests (model, db, import, scan, github parsing)
+cargo test           # library tests (model, db, import, dupes, selection, scan, github parsing, icon)
 ```
 
-SQLite is compiled in through `rusqlite`'s `bundled` feature, so no system SQLite library is needed. The GitHub import needs the `gh` CLI; everything else works without it.
+SQLite is compiled in through `rusqlite`'s `bundled` feature, so no system SQLite library is needed. On Windows, `build.rs` embeds the icon with `winresource`, which uses the Windows SDK's resource compiler. If that's missing, the build still succeeds with a warning and the `.exe` keeps the default icon. The GitHub import needs the `gh` CLI; everything else works without it.
 
 ## Where data is stored
 
@@ -87,53 +110,70 @@ If the database can't be opened, the app shows an error window instead and chang
 
 ```
 src/
-  lib.rs     library crate `project_tracker`: everything except the GUI
-  model.rs   domain types, form validation, group helpers, query description (no I/O)
-  db.rs      all SQL: schema migrations and CRUD/query methods on `Database`
-  import.rs  import candidates; matching against tracked projects and merge plans (no I/O)
-  scan.rs    finding git repos on disk and reading their metadata
-  github.rs  `gh repo list` wrapper and JSON parsing
-  main.rs    binary: resolves the DB path, opens it, starts eframe
-  app.rs     egui UI: `TrackerApp` state, views, and the `Action` loop
+  lib.rs       library crate `project_tracker`: everything except the GUI
+  model.rs     domain types, form validation, group helpers, query description (no I/O)
+  db.rs        all SQL: schema migrations, CRUD, bulk changes and queries on `Database`
+  import.rs    import candidates; matching against tracked projects and merge plans (no I/O)
+  dupes.rs     finding likely duplicate projects and merging them (no I/O)
+  selection.rs list selection: click, Ctrl/Shift-click and arrow-key rules (no I/O)
+  scan.rs      finding git repos on disk and reading their metadata
+  github.rs    `gh repo list` / `gh api user` wrappers and JSON parsing
+  launch.rs    opening folders, editor and terminal; running projects; self-launch detection
+  icon.rs      the app icon, drawn in code, plus a .ico writer (no dependencies)
+  main.rs      binary: resolves the DB path, opens it, starts eframe
+  app.rs       egui UI: `TrackerApp` state, views, and the `Action` loop
+build.rs       embeds the icon from icon.rs in the Windows .exe
 ```
 
 The package is named `coding_project_tracker`, while both the library and the binary are named `project_tracker`.
 
 ### model.rs
 
-- `ProjectStatus` and `TagKind` are enums. They are stored as stable lowercase strings (`as_str` / `parse`). `ProjectStatus::ASSIGNABLE` is every status except `Unset`.
+- `ProjectStatus` and `TagKind` (technology, skill, label) are enums. They are stored as stable lowercase strings (`as_str` / `parse`). `ProjectStatus::ASSIGNABLE` is every status except `Unset`, in the order of the 1–8 keys. `ProjectStatus::SHELVED` lists the put-away statuses that are hidden by default.
 - `Project` is a saved row, with tags loaded.
 - `ProjectForm` holds the raw text typed into the form. `ProjectForm::validate()` returns a normalized `ProjectData` or a list of every error.
 - `ProjectData` holds validated fields and is the input to `create_project` and `update_project`.
 - `normalize_group` and `groups_with_ancestors` are helpers for group paths, which are always stored `/`-separated.
-- `ProjectQuery` and `SortOrder` describe a list request. The default lists every non-archived project, most recently modified first.
+- `ProjectQuery` and `SortOrder` describe a list request. `hidden_statuses` lists the statuses to leave out. The default hides the shelved statuses and sorts by status (Active first, via `ProjectStatus::sort_rank`), with the most recently modified first within each status. `ProjectQuery::all()` and `ProjectQuery::only(status)` are shortcuts.
 
 ### db.rs
 
-- **Schema:** `projects` (including a nullable `group_path`), `tags` (`kind` + `name COLLATE NOCASE`, unique together), and the join table `project_tags` (`ON DELETE CASCADE`). Foreign keys are enabled on every connection.
-- **Migrations:** `MIGRATIONS` is an append-only list, and its version is tracked in `PRAGMA user_version`. The current version is 2, which added `group_path`. Each step runs in its own transaction. Before migrating an existing database, `Database::open` writes a copy alongside it (`projects.db.backup-v<N>`) with `VACUUM INTO`. A database from a *newer* schema is refused and left untouched.
-- **API:** `open`, `open_in_memory`, `create_project`, `get_project`, `update_project`, `set_status`, `archive_project`, `list_projects(&ProjectQuery)`, `list_tags(TagKind)` and `list_groups`.
+- **Schema:** `projects` (including the nullable `group_path` and `run_command`, and the `favorite` flag), `tags` (`kind` + `name COLLATE NOCASE`, unique together; technologies, skills and labels), and the join table `project_tags` (`ON DELETE CASCADE`). Foreign keys are enabled on every connection, except while migrating.
+- **Migrations:** `MIGRATIONS` is an append-only list, and its version is tracked in `PRAGMA user_version`. The current version is 5: v2 added `group_path`, v3 added `run_command`, v4 added `favorite`, and v5 rebuilt `tags` without its technology/skill-only CHECK so that labels fit. Each step runs in its own transaction, with foreign keys off (rebuilding a table means dropping it, which would otherwise cascade) and a `PRAGMA foreign_key_check` before it commits. Before migrating an existing database, `Database::open` writes a copy alongside it (`projects.db.backup-v<N>`) with `VACUUM INTO`. A database from a *newer* schema is refused and left untouched.
+- **API:** `open`, `open_in_memory`, `create_project`, `get_project`, `update_project`, `set_status`, `set_favorite`, `archive_project`, `list_projects(&ProjectQuery)`, `list_tags(TagKind)`, `list_groups`, `status_counts`, `rename_group` and `rename_tag`. The bulk methods `set_status_many`, `set_group_many`, `set_favorite_many`, `add_tag` and `remove_tag` each run in one transaction. `merge_projects` saves the merged keeper and archives and labels the others, all or nothing. `list_projects` loads every listed project's tags with a single query.
 - Timestamps are stored as UTC through chrono and displayed in local time.
 
 ### import.rs, scan.rs and github.rs
 
-`scan::scan_with_progress` and `github::fetch_repos` each produce a list of `import::Candidate`s. `import::plan` then compares each candidate with the existing projects and returns `Plan::New`, `Plan::Update { merged, changes, .. }` or `Plan::UpToDate`. Matching uses `dir_key` and `repo_key`, which normalize paths and URLs. On Windows, `github::quiet_command` runs `gh` without flashing a console window.
+`scan::scan_with_progress` and `github::fetch_repos` each produce a list of `import::Candidate`s. `import::plan` then compares each candidate with the existing projects and returns `Plan::New`, `Plan::Update { merged, changes, .. }` or `Plan::UpToDate`. Matching uses `dir_key` and `repo_key`, which normalize paths and URLs. `import::mark_foreign` and `import::apply_github_info` flag forks and other people's repos in a local scan. On Windows, `launch::quiet_command` runs helper processes such as `gh` without flashing a console window.
+
+### launch.rs
+
+`project_dir`, `effective_command` (the project's own command, else `suggested_command`), `open_folder`, `open_in_editor`, `open_terminal` and `run`. `is_this_app` checks whether the running exe lives inside a project's folder. `self_target_dir` then picks a `CARGO_TARGET_DIR` that doesn't contain the running exe.
 
 ### app.rs
 
-Views never touch the database. Each frame, the UI pushes `Action`s (Select, New, Edit, Save, Archive, filters, imports, status choices, and so on) into a list. After layout, `TrackerApp::handle` applies them, and `reload()` re-runs the query. The main view is `View::Empty`, `View::Detail(id)`, `View::Edit { .. }` or `View::Import(..)`. While you are editing or importing, the list and the toolbar actions are disabled, so unsaved input can't be lost.
+Views never touch the database. Each frame, the UI pushes `Action`s (clicks, New, Edit, Save, bulk changes, filters, imports, status choices, merges, and so on) into a list. After layout, `TrackerApp::handle` applies them, and `reload()` re-runs the query. The main view is `View::Empty`, `View::Detail(id)`, `View::Edit { .. }`, `View::Import(..)`, `View::Bulk` (two or more selected) or `View::Duplicates(..)`. The list records the order it drew projects in (`list_order`), which Shift-click ranges and the arrow keys use; see `selection.rs`. While you are editing or importing, the list and the toolbar actions are disabled, so unsaved input can't be lost.
 
 Imports run on a background thread. The result comes back over an `mpsc` channel, which is checked every frame, and a shared `scan::Progress` provides the live counters and cancellation. The status dialog is a `StatusQueue` of project ids, drawn as an `egui::Window` on top of the main view.
 
 ## Tests
 
-There are 31 unit tests across `model.rs`, `db.rs`, `import.rs`, `scan.rs` and `github.rs`. They cover:
+There are 59 unit tests across `model.rs`, `db.rs`, `import.rs`, `dupes.rs`, `selection.rs`, `scan.rs`, `github.rs`, `launch.rs` and `icon.rs`. They cover:
 
 - validation, tag parsing and group normalization
 - CRUD, tag sharing and cleanup
-- search, filtering (including group prefixes) and sorting
-- archiving and `set_status`
-- persistence across connections, and schema-version handling, including a v1→v2 migration with a backup
+- search, filtering (including group prefixes) and sorting (including by status and by technology)
+- fork and someone-else's detection
+- run-command suggestions and self-launch detection
+- archiving, `set_status`, favorites, status visibility and status counts
+- bulk status, group, favorite and tag changes, and labels
+- renaming groups (with nested groups) and tags (including merging into an existing one)
+- type-ahead suggestions for single values and tag lists
+- duplicate detection (name keys, repositories, folders, numbered versions) and merging
+- click, Ctrl/Shift-click and arrow-key selection
+- the .ico file layout
+- persistence across connections, and schema-version handling, including a v1 migration with a backup and the v4→v5 tags rebuild
 - URL and path matching, and merge plans
 - repository discovery on a temporary folder tree, including skipped folders, nested repos, worktrees, README summaries, progress and cancellation
 - parsing of `gh` JSON

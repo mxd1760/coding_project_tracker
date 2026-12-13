@@ -23,6 +23,9 @@ pub struct Candidate {
     pub archived_upstream: bool,
     /// GitHub only: the repository is a fork.
     pub is_fork: bool,
+    /// The repository's GitHub owner is someone other than the signed-in
+    /// user (e.g. a local clone of another person's project).
+    pub foreign: bool,
 }
 
 impl Candidate {
@@ -37,7 +40,20 @@ impl Candidate {
             last_activity: None,
             archived_upstream: false,
             is_fork: false,
+            foreign: false,
         }
+    }
+
+    /// A fork or a copy of someone else's repository, rather than the user's own work.
+    pub fn is_others(&self) -> bool {
+        self.is_fork || self.foreign
+    }
+
+    /// The GitHub account that owns the repository, if it is on github.com.
+    pub fn github_owner(&self) -> Option<String> {
+        let path = repo_path(self.repo_url.as_deref()?)?;
+        let mut parts = path.split('/');
+        (parts.next()? == "github.com").then(|| parts.next().map(str::to_string))?
     }
 
     /// Data for a brand-new project. Status is left `Unset` so the user can
@@ -52,7 +68,40 @@ impl Candidate {
             status: ProjectStatus::Unset,
             technologies: self.technologies.clone(),
             skills: Vec::new(),
+            labels: Vec::new(),
             next_action: None,
+            run_command: None,
+        }
+    }
+}
+
+/// Copy what GitHub knows (fork, archived, description) onto local
+/// candidates whose remote is one of `github_repos`. A local scan alone can't
+/// tell that a clone of your own repository is actually a fork.
+pub fn apply_github_info(local: &mut [Candidate], github_repos: &[Candidate]) {
+    for c in local {
+        let Some(key) = c.repo_url.as_deref().and_then(repo_key) else {
+            continue;
+        };
+        if let Some(gh) = github_repos
+            .iter()
+            .find(|g| g.repo_url.as_deref().and_then(repo_key).as_deref() == Some(key.as_str()))
+        {
+            c.is_fork |= gh.is_fork;
+            c.archived_upstream |= gh.archived_upstream;
+            if c.description.is_empty() {
+                c.description = gh.description.clone();
+            }
+        }
+    }
+}
+
+/// Flag candidates whose GitHub owner isn't `login` (case-insensitive).
+/// Repositories not on GitHub, or without a remote, are left alone.
+pub fn mark_foreign(candidates: &mut [Candidate], login: &str) {
+    for c in candidates {
+        if let Some(owner) = c.github_owner() {
+            c.foreign = !owner.eq_ignore_ascii_case(login);
         }
     }
 }
@@ -227,7 +276,10 @@ mod tests {
             status: ProjectStatus::Active,
             technologies: vec!["Rust".into()],
             skills: vec![],
+            labels: vec![],
             next_action: None,
+            run_command: None,
+            favorite: false,
             created_at: now,
             updated_at: now,
         }
@@ -318,6 +370,47 @@ mod tests {
                 existing_name: "Remote".into()
             }
         );
+    }
+
+    #[test]
+    fn foreign_repos_are_flagged() {
+        let mut mine = Candidate::named("mine");
+        mine.repo_url = Some("https://github.com/Me/mine".into());
+        let mut theirs = Candidate::named("theirs");
+        theirs.repo_url = Some("https://github.com/someone/theirs".into());
+        let mut elsewhere = Candidate::named("gitlab");
+        elsewhere.repo_url = Some("https://gitlab.com/someone/x".into());
+        let local_only = Candidate::named("local");
+        let mut fork = Candidate::named("fork");
+        fork.is_fork = true;
+
+        assert_eq!(theirs.github_owner().as_deref(), Some("someone"));
+        assert_eq!(elsewhere.github_owner(), None);
+
+        let mut all = vec![mine, theirs, elsewhere, local_only, fork];
+        mark_foreign(&mut all, "me");
+        let others: Vec<bool> = all.iter().map(|c| c.is_others()).collect();
+        assert_eq!(others, vec![false, true, false, false, true]);
+    }
+
+    #[test]
+    fn github_info_marks_local_forks() {
+        let mut local = Candidate::named("clone");
+        local.repo_url = Some("https://github.com/me/forked".into());
+        local.description = "my notes".into();
+        let mut other = Candidate::named("other");
+        other.repo_url = Some("https://github.com/me/own".into());
+        let mut gh_fork = Candidate::named("forked");
+        gh_fork.repo_url = Some("https://github.com/Me/Forked".into());
+        gh_fork.is_fork = true;
+        gh_fork.archived_upstream = true;
+        gh_fork.description = "upstream text".into();
+
+        let mut all = vec![local, other];
+        apply_github_info(&mut all, &[gh_fork]);
+        assert!(all[0].is_fork && all[0].archived_upstream);
+        assert_eq!(all[0].description, "my notes"); // not overwritten
+        assert!(!all[1].is_fork);
     }
 
     #[test]

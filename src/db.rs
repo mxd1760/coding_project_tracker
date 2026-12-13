@@ -1,6 +1,9 @@
 //! SQLite persistence. All SQL in the application lives in this module.
 
-use crate::model::{Project, ProjectData, ProjectQuery, ProjectStatus, SortOrder, TagKind};
+use crate::model::{
+    DUPLICATE_LABEL, Project, ProjectData, ProjectQuery, ProjectStatus, SortOrder, TagKind,
+};
+use std::collections::HashMap;
 use chrono::{DateTime, Utc};
 use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSqlOutput, Value, ValueRef};
 use rusqlite::{Connection, OptionalExtension, Row, ToSql, Transaction, params, params_from_iter};
@@ -47,6 +50,28 @@ const MIGRATIONS: &[&str] = &[
     r#"
     ALTER TABLE projects ADD COLUMN group_path TEXT;
     "#,
+    // v3: command that runs the project from its local directory
+    r#"
+    ALTER TABLE projects ADD COLUMN run_command TEXT;
+    "#,
+    // v4: programs the user runs regularly
+    r#"
+    ALTER TABLE projects ADD COLUMN favorite INTEGER NOT NULL DEFAULT 0;
+    "#,
+    // v5: tags gain a third kind, "label". The v1 CHECK only allowed technology
+    // and skill, and SQLite can't alter a CHECK, so the table is rebuilt (ids
+    // kept, so project_tags stays valid). Kinds are now checked in Rust only.
+    r#"
+    CREATE TABLE tags_v5 (
+        id   INTEGER PRIMARY KEY,
+        kind TEXT NOT NULL,
+        name TEXT NOT NULL COLLATE NOCASE,
+        UNIQUE (kind, name)
+    );
+    INSERT INTO tags_v5 (id, kind, name) SELECT id, kind, name FROM tags;
+    DROP TABLE tags;
+    ALTER TABLE tags_v5 RENAME TO tags;
+    "#,
 ];
 
 pub const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
@@ -61,6 +86,8 @@ pub enum DbError {
         supported: i64,
     },
     NotFound(i64),
+    /// A schema migration failed a consistency check and was rolled back.
+    Migration(String),
 }
 
 impl fmt::Display for DbError {
@@ -74,6 +101,7 @@ impl fmt::Display for DbError {
                  understands up to version {supported}. It was not modified."
             ),
             DbError::NotFound(id) => write!(f, "Project {id} no longer exists."),
+            DbError::Migration(e) => write!(f, "Could not upgrade the database: {e}"),
         }
     }
 }
@@ -115,7 +143,8 @@ impl ToSql for TagKind {
 }
 
 const PROJECT_COLUMNS: &str = "p.id, p.name, p.description, p.repo_url, p.local_dir, p.status, \
-                               p.next_action, p.created_at, p.updated_at, p.group_path";
+                               p.next_action, p.created_at, p.updated_at, p.group_path, \
+                               p.run_command, p.favorite";
 
 pub struct Database {
     conn: Connection,
@@ -146,9 +175,13 @@ impl Database {
     }
 
     fn init(conn: Connection) -> DbResult<Self> {
-        conn.pragma_update(None, "foreign_keys", true)?;
+        // Foreign keys stay off while migrating: rebuilding a table (v5) means
+        // dropping it, which with them on would cascade-delete its links.
+        // Each step is checked with `foreign_key_check` instead.
+        conn.pragma_update(None, "foreign_keys", false)?;
         let mut db = Database { conn };
         db.migrate()?;
+        db.conn.pragma_update(None, "foreign_keys", true)?;
         Ok(db)
     }
 
@@ -165,6 +198,15 @@ impl Database {
             // both land, or neither does.
             let tx = self.conn.transaction()?;
             tx.execute_batch(sql)?;
+            let broken: Option<String> = tx
+                .query_row("PRAGMA foreign_key_check", [], |r| r.get(0))
+                .optional()?;
+            if let Some(table) = broken {
+                return Err(DbError::Migration(format!(
+                    "step {} left broken references in {table}; nothing was changed",
+                    i + 1
+                )));
+            }
             tx.pragma_update(None, "user_version", (i + 1) as i64)?;
             tx.commit()?;
         }
@@ -177,8 +219,8 @@ impl Database {
         tx.execute(
             "INSERT INTO projects
                 (name, description, repo_url, local_dir, status, next_action, created_at, updated_at,
-                 group_path)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, ?8)",
+                 group_path, run_command)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, ?8, ?9)",
             params![
                 data.name,
                 data.description,
@@ -187,7 +229,8 @@ impl Database {
                 data.status,
                 data.next_action,
                 now,
-                data.group
+                data.group,
+                data.run_command
             ],
         )?;
         let id = tx.last_insert_rowid();
@@ -213,27 +256,7 @@ impl Database {
 
     pub fn update_project(&mut self, id: i64, data: &ProjectData) -> DbResult<Project> {
         let tx = self.conn.transaction()?;
-        let changed = tx.execute(
-            "UPDATE projects
-             SET name = ?1, description = ?2, repo_url = ?3, local_dir = ?4,
-                 status = ?5, next_action = ?6, updated_at = ?7, group_path = ?8
-             WHERE id = ?9",
-            params![
-                data.name,
-                data.description,
-                data.repo_url,
-                data.local_dir,
-                data.status,
-                data.next_action,
-                Utc::now(),
-                data.group,
-                id
-            ],
-        )?;
-        if changed == 0 {
-            return Err(DbError::NotFound(id));
-        }
-        replace_tags(&tx, id, data)?;
+        update_in(&tx, id, data, Utc::now())?;
         tx.commit()?;
         self.get_project(id)?.ok_or(DbError::NotFound(id))
     }
@@ -256,6 +279,218 @@ impl Database {
         self.get_project(id)?.ok_or(DbError::NotFound(id))
     }
 
+    /// Mark or unmark a project as a favorite. This isn't a change to the project
+    /// itself, so `updated_at` is left alone.
+    pub fn set_favorite(&mut self, id: i64, favorite: bool) -> DbResult<Project> {
+        if self.set_favorite_many(&[id], favorite)? == 0 && self.get_project(id)?.is_none() {
+            return Err(DbError::NotFound(id));
+        }
+        self.get_project(id)?.ok_or(DbError::NotFound(id))
+    }
+
+    /// Set the status of every project in `ids`. Projects that already have it
+    /// (or don't exist) are left alone. Returns how many changed.
+    pub fn set_status_many(&mut self, ids: &[i64], status: ProjectStatus) -> DbResult<usize> {
+        let tx = self.conn.transaction()?;
+        let now = Utc::now();
+        let mut changed = 0;
+        for id in ids {
+            changed += tx.execute(
+                "UPDATE projects SET status = ?1, updated_at = ?2 WHERE id = ?3 AND status <> ?1",
+                params![status, now, id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(changed)
+    }
+
+    /// Move every project in `ids` to `group` (already normalized; `None`
+    /// removes the group). Returns how many changed.
+    pub fn set_group_many(&mut self, ids: &[i64], group: Option<&str>) -> DbResult<usize> {
+        let tx = self.conn.transaction()?;
+        let now = Utc::now();
+        let mut changed = 0;
+        for id in ids {
+            changed += tx.execute(
+                "UPDATE projects SET group_path = ?1, updated_at = ?2
+                 WHERE id = ?3 AND group_path IS NOT ?1",
+                params![group, now, id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(changed)
+    }
+
+    /// Favorite or unfavorite every project in `ids` (without touching
+    /// `updated_at`). Returns how many changed.
+    pub fn set_favorite_many(&mut self, ids: &[i64], favorite: bool) -> DbResult<usize> {
+        let tx = self.conn.transaction()?;
+        let mut changed = 0;
+        for id in ids {
+            changed += tx.execute(
+                "UPDATE projects SET favorite = ?1 WHERE id = ?2 AND favorite <> ?1",
+                params![favorite, id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(changed)
+    }
+
+    /// Add the tag `name` of `kind` to every project in `ids`. Returns how many
+    /// projects didn't have it yet.
+    pub fn add_tag(&mut self, ids: &[i64], kind: TagKind, name: &str) -> DbResult<usize> {
+        let tx = self.conn.transaction()?;
+        let now = Utc::now();
+        let mut added = 0;
+        for &id in ids {
+            if link_tag(&tx, id, kind, name)? {
+                touch(&tx, id, now)?;
+                added += 1;
+            }
+        }
+        tx.commit()?;
+        Ok(added)
+    }
+
+    /// Remove the tag `name` of `kind` (case-insensitive) from every project in
+    /// `ids`. Returns how many projects had it.
+    pub fn remove_tag(&mut self, ids: &[i64], kind: TagKind, name: &str) -> DbResult<usize> {
+        let tx = self.conn.transaction()?;
+        let now = Utc::now();
+        let mut removed = 0;
+        for &id in ids {
+            let n = tx.execute(
+                "DELETE FROM project_tags WHERE project_id = ?1
+                 AND tag_id = (SELECT id FROM tags WHERE kind = ?2 AND name = ?3)",
+                params![id, kind, name],
+            )?;
+            if n > 0 {
+                touch(&tx, id, now)?;
+                removed += 1;
+            }
+        }
+        delete_unused_tags(&tx)?;
+        tx.commit()?;
+        Ok(removed)
+    }
+
+    /// Rename the group `old` (case-insensitive) to `new` (already
+    /// normalized) on every project, including groups nested inside it:
+    /// "Rust/Tinkerng/Deep" follows "Rust/Tinkerng". Renaming onto an
+    /// existing group merges the two. Like favorites, this reorganizes rather
+    /// than edits, so `updated_at` is left alone. Returns how many projects moved.
+    pub fn rename_group(&mut self, old: &str, new: &str) -> DbResult<usize> {
+        let tx = self.conn.transaction()?;
+        let rows: Vec<(i64, String)> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, group_path FROM projects
+                 WHERE group_path = ?1 COLLATE NOCASE OR group_path LIKE ?2 ESCAPE '\\'",
+            )?;
+            stmt.query_map(params![old, format!("{}/%", escape_like(old))], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?
+            .collect::<Result<_, _>>()?
+        };
+        let mut changed = 0;
+        for (id, path) in rows {
+            // SQLite only folds ASCII case, so the matched prefix has the
+            // same byte length as `old`.
+            let rest = path.get(old.len()..).unwrap_or("");
+            let renamed = format!("{new}{rest}");
+            if renamed != path {
+                tx.execute(
+                    "UPDATE projects SET group_path = ?1 WHERE id = ?2",
+                    params![renamed, id],
+                )?;
+                changed += 1;
+            }
+        }
+        tx.commit()?;
+        Ok(changed)
+    }
+
+    /// Rename a tag of `kind` everywhere it's used. If a tag named `new`
+    /// already exists, the two are merged. A change of capitalization alone
+    /// just renames. Returns how many projects carry the tag afterwards
+    /// because of this rename (0 if `old` doesn't exist).
+    pub fn rename_tag(&mut self, kind: TagKind, old: &str, new: &str) -> DbResult<usize> {
+        let tx = self.conn.transaction()?;
+        let find = |name: &str| -> DbResult<Option<i64>> {
+            Ok(tx
+                .query_row(
+                    "SELECT id FROM tags WHERE kind = ?1 AND name = ?2",
+                    params![kind, name],
+                    |r| r.get(0),
+                )
+                .optional()?)
+        };
+        let Some(old_id) = find(old)? else {
+            return Ok(0);
+        };
+        let affected: usize = tx.query_row(
+            "SELECT COUNT(*) FROM project_tags WHERE tag_id = ?1",
+            [old_id],
+            |r| r.get::<_, i64>(0),
+        )? as usize;
+        match find(new)? {
+            Some(new_id) if new_id != old_id => {
+                tx.execute(
+                    "INSERT OR IGNORE INTO project_tags (project_id, tag_id)
+                     SELECT project_id, ?2 FROM project_tags WHERE tag_id = ?1",
+                    [old_id, new_id],
+                )?;
+                tx.execute("DELETE FROM project_tags WHERE tag_id = ?1", [old_id])?;
+                tx.execute("DELETE FROM tags WHERE id = ?1", [old_id])?;
+            }
+            _ => {
+                tx.execute(
+                    "UPDATE tags SET name = ?1 WHERE id = ?2",
+                    params![new, old_id],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(affected)
+    }
+
+    /// Fold `others` into `keeper`: save `merged` (normally from
+    /// [`crate::dupes::merge_into`]) as the keeper's data, and set each of the
+    /// others to Archived with the [`DUPLICATE_LABEL`] label. Nothing is
+    /// deleted. All or nothing.
+    pub fn merge_projects(
+        &mut self,
+        keeper: i64,
+        merged: &ProjectData,
+        others: &[i64],
+    ) -> DbResult<Project> {
+        let tx = self.conn.transaction()?;
+        let now = Utc::now();
+        update_in(&tx, keeper, merged, now)?;
+        for &id in others.iter().filter(|&&id| id != keeper) {
+            let n = tx.execute(
+                "UPDATE projects SET status = ?1, updated_at = ?2 WHERE id = ?3",
+                params![ProjectStatus::Archived, now, id],
+            )?;
+            if n == 0 {
+                return Err(DbError::NotFound(id));
+            }
+            link_tag(&tx, id, TagKind::Label, DUPLICATE_LABEL)?;
+        }
+        tx.commit()?;
+        self.get_project(keeper)?.ok_or(DbError::NotFound(keeper))
+    }
+
+    /// How many projects have each status (ignoring every filter).
+    pub fn status_counts(&self) -> DbResult<HashMap<ProjectStatus, usize>> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT status, COUNT(*) FROM projects GROUP BY status")?;
+        let counts = stmt
+            .query_map([], |r| Ok((r.get::<_, ProjectStatus>(0)?, r.get::<_, i64>(1)? as usize)))?
+            .collect::<Result<HashMap<_, _>, _>>()?;
+        Ok(counts)
+    }
+
     /// List projects matching `query`, in the requested order.
     pub fn list_projects(&self, query: &ProjectQuery) -> DbResult<Vec<Project>> {
         let mut sql = format!("SELECT {PROJECT_COLUMNS} FROM projects p WHERE 1 = 1");
@@ -269,21 +504,18 @@ impl Database {
             args.push(Value::Text(pattern));
         }
 
-        match query.status {
-            Some(status) => {
-                sql.push_str(" AND p.status = ?");
-                args.push(Value::Text(status.as_str().into()));
+        if !query.hidden_statuses.is_empty() {
+            let marks = vec!["?"; query.hidden_statuses.len()].join(", ");
+            sql.push_str(&format!(" AND p.status NOT IN ({marks})"));
+            for s in &query.hidden_statuses {
+                args.push(Value::Text(s.as_str().into()));
             }
-            None if !query.include_archived => {
-                sql.push_str(" AND p.status <> ?");
-                args.push(Value::Text(ProjectStatus::Archived.as_str().into()));
-            }
-            None => {}
         }
 
         for (kind, name) in [
             (TagKind::Technology, &query.technology),
             (TagKind::Skill, &query.skill),
+            (TagKind::Label, &query.label),
         ] {
             if let Some(name) = name {
                 sql.push_str(
@@ -303,18 +535,31 @@ impl Database {
             args.push(Value::Text(format!("{}/%", escape_like(group))));
         }
 
-        sql.push_str(match query.sort {
-            SortOrder::Name => " ORDER BY p.name COLLATE NOCASE, p.id",
-            SortOrder::LastModified => " ORDER BY p.updated_at DESC, p.id DESC",
+        if query.favorites_only {
+            sql.push_str(" AND p.favorite");
+        }
+
+        let status_rank = status_rank_sql();
+        let first_tech = "(SELECT MIN(t.name COLLATE NOCASE) FROM project_tags pt \
+                          JOIN tags t ON t.id = pt.tag_id \
+                          WHERE pt.project_id = p.id AND t.kind = 'technology')";
+        sql.push_str(&match query.sort {
+            SortOrder::Name => " ORDER BY p.name COLLATE NOCASE, p.id".to_string(),
+            SortOrder::LastModified => " ORDER BY p.updated_at DESC, p.id DESC".to_string(),
+            SortOrder::Status => {
+                format!(" ORDER BY {status_rank}, p.updated_at DESC, p.id DESC")
+            }
+            SortOrder::Technology => format!(
+                " ORDER BY {first_tech} IS NULL, {first_tech} COLLATE NOCASE, {status_rank}, \
+                 p.name COLLATE NOCASE, p.id"
+            ),
         });
 
         let mut stmt = self.conn.prepare(&sql)?;
         let mut projects = stmt
             .query_map(params_from_iter(args), project_from_row)?
             .collect::<Result<Vec<_>, _>>()?;
-        for p in &mut projects {
-            self.load_tags(p)?;
-        }
+        self.load_all_tags(&mut projects)?;
         Ok(projects)
     }
 
@@ -343,24 +588,60 @@ impl Database {
     }
 
     fn load_tags(&self, project: &mut Project) -> DbResult<()> {
+        self.load_all_tags(std::slice::from_mut(project))
+    }
+
+    /// Fill in the tags of every project in `projects` with one query.
+    fn load_all_tags(&self, projects: &mut [Project]) -> DbResult<()> {
+        if projects.is_empty() {
+            return Ok(());
+        }
+        let index: HashMap<i64, usize> =
+            projects.iter().enumerate().map(|(i, p)| (p.id, i)).collect();
+        for p in projects.iter_mut() {
+            p.technologies.clear();
+            p.skills.clear();
+            p.labels.clear();
+        }
+        // For a single project, ask for just its rows; otherwise read the whole
+        // (small) link table rather than building a huge IN list.
+        let single = (projects.len() == 1).then(|| projects[0].id);
         let mut stmt = self.conn.prepare_cached(
-            "SELECT t.kind, t.name FROM project_tags pt JOIN tags t ON t.id = pt.tag_id
-             WHERE pt.project_id = ?1 ORDER BY t.name COLLATE NOCASE",
+            "SELECT pt.project_id, t.kind, t.name FROM project_tags pt
+             JOIN tags t ON t.id = pt.tag_id
+             WHERE ?1 IS NULL OR pt.project_id = ?1
+             ORDER BY t.name COLLATE NOCASE",
         )?;
-        let mut rows = stmt.query([project.id])?;
-        project.technologies.clear();
-        project.skills.clear();
+        let mut rows = stmt.query([single])?;
         while let Some(row) = rows.next()? {
-            let kind: String = row.get(0)?;
-            let name: String = row.get(1)?;
-            if kind == TagKind::Technology.as_str() {
-                project.technologies.push(name);
-            } else {
-                project.skills.push(name);
+            let id: i64 = row.get(0)?;
+            let Some(&i) = index.get(&id) else {
+                continue;
+            };
+            let kind: String = row.get(1)?;
+            let name: String = row.get(2)?;
+            let p = &mut projects[i];
+            match TagKind::parse(&kind) {
+                Some(TagKind::Technology) => p.technologies.push(name),
+                Some(TagKind::Skill) => p.skills.push(name),
+                Some(TagKind::Label) => p.labels.push(name),
+                // Written by a newer version of the app; leave it alone.
+                None => {}
             }
         }
         Ok(())
     }
+}
+
+/// `CASE p.status WHEN 'active' THEN 0 ... END`, from [`ProjectStatus::sort_rank`].
+/// Built only from the enum's fixed storage strings, never from user input.
+fn status_rank_sql() -> String {
+    let mut sql = String::from("CASE p.status");
+    for s in ProjectStatus::ALL {
+        sql.push_str(&format!(" WHEN '{}' THEN {}", s.as_str(), s.sort_rank()));
+    }
+    sql.push_str(" ELSE 99 END");
+    sql
 }
 
 fn schema_version(conn: &Connection) -> DbResult<i64> {
@@ -385,13 +666,16 @@ fn project_from_row(row: &Row<'_>) -> rusqlite::Result<Project> {
         created_at: row.get::<_, DateTime<Utc>>(7)?,
         updated_at: row.get::<_, DateTime<Utc>>(8)?,
         group: row.get(9)?,
+        run_command: row.get(10)?,
+        favorite: row.get(11)?,
         technologies: Vec::new(),
         skills: Vec::new(),
+        labels: Vec::new(),
     })
 }
 
-/// Replace a project's technology and skill tags, creating tags as needed and
-/// removing tags no project uses any more.
+/// Replace a project's technologies, skills and labels, creating tags as
+/// needed and removing tags no project uses any more.
 fn replace_tags(tx: &Transaction<'_>, project_id: i64, data: &ProjectData) -> DbResult<()> {
     tx.execute(
         "DELETE FROM project_tags WHERE project_id = ?1",
@@ -400,28 +684,75 @@ fn replace_tags(tx: &Transaction<'_>, project_id: i64, data: &ProjectData) -> Db
     for (kind, names) in [
         (TagKind::Technology, &data.technologies),
         (TagKind::Skill, &data.skills),
+        (TagKind::Label, &data.labels),
     ] {
         for name in names {
-            tx.execute(
-                "INSERT INTO tags (kind, name) VALUES (?1, ?2) ON CONFLICT (kind, name) DO NOTHING",
-                params![kind, name],
-            )?;
-            let tag_id: i64 = tx.query_row(
-                "SELECT id FROM tags WHERE kind = ?1 AND name = ?2",
-                params![kind, name],
-                |r| r.get(0),
-            )?;
-            tx.execute(
-                "INSERT OR IGNORE INTO project_tags (project_id, tag_id) VALUES (?1, ?2)",
-                [project_id, tag_id],
-            )?;
+            link_tag(tx, project_id, kind, name)?;
         }
     }
+    delete_unused_tags(tx)
+}
+
+/// Attach a tag to a project, creating the tag if needed. Returns whether the
+/// project didn't have it before.
+fn link_tag(tx: &Transaction<'_>, project_id: i64, kind: TagKind, name: &str) -> DbResult<bool> {
+    tx.execute(
+        "INSERT INTO tags (kind, name) VALUES (?1, ?2) ON CONFLICT (kind, name) DO NOTHING",
+        params![kind, name],
+    )?;
+    let tag_id: i64 = tx.query_row(
+        "SELECT id FROM tags WHERE kind = ?1 AND name = ?2",
+        params![kind, name],
+        |r| r.get(0),
+    )?;
+    let added = tx.execute(
+        "INSERT OR IGNORE INTO project_tags (project_id, tag_id) VALUES (?1, ?2)",
+        [project_id, tag_id],
+    )?;
+    Ok(added > 0)
+}
+
+fn delete_unused_tags(tx: &Transaction<'_>) -> DbResult<()> {
     tx.execute(
         "DELETE FROM tags WHERE id NOT IN (SELECT tag_id FROM project_tags)",
         [],
     )?;
     Ok(())
+}
+
+fn touch(tx: &Transaction<'_>, id: i64, now: DateTime<Utc>) -> DbResult<()> {
+    tx.execute(
+        "UPDATE projects SET updated_at = ?1 WHERE id = ?2",
+        params![now, id],
+    )?;
+    Ok(())
+}
+
+/// The UPDATE half of [`Database::update_project`].
+fn update_in(tx: &Transaction<'_>, id: i64, data: &ProjectData, now: DateTime<Utc>) -> DbResult<()> {
+    let changed = tx.execute(
+        "UPDATE projects
+         SET name = ?1, description = ?2, repo_url = ?3, local_dir = ?4,
+             status = ?5, next_action = ?6, updated_at = ?7, group_path = ?8,
+             run_command = ?9
+         WHERE id = ?10",
+        params![
+            data.name,
+            data.description,
+            data.repo_url,
+            data.local_dir,
+            data.status,
+            data.next_action,
+            now,
+            data.group,
+            data.run_command,
+            id
+        ],
+    )?;
+    if changed == 0 {
+        return Err(DbError::NotFound(id));
+    }
+    replace_tags(tx, id, data)
 }
 
 fn escape_like(s: &str) -> String {
@@ -453,10 +784,7 @@ mod tests {
     }
 
     fn all() -> ProjectQuery {
-        ProjectQuery {
-            include_archived: true,
-            ..Default::default()
-        }
+        ProjectQuery::all()
     }
 
     #[test]
@@ -471,7 +799,9 @@ mod tests {
             status: ProjectStatus::Active,
             technologies: vec!["Rust".into(), "SQLite".into()],
             skills: vec!["GUI design".into()],
+            labels: vec!["daily".into(), "tools".into()],
             next_action: Some("Add tests".into()),
+            run_command: Some("cargo run".into()),
         };
         let created = db.create_project(&input).unwrap();
         assert_eq!(ProjectData::from(&created), input);
@@ -539,10 +869,7 @@ mod tests {
             names(&db.list_projects(&ProjectQuery::default()).unwrap()),
             vec!["Current"]
         );
-        let only_archived = ProjectQuery {
-            status: Some(ProjectStatus::Archived),
-            ..Default::default()
-        };
+        let only_archived = ProjectQuery::only(ProjectStatus::Archived);
         assert_eq!(
             names(&db.list_projects(&only_archived).unwrap()),
             vec!["Old thing"]
@@ -659,7 +986,7 @@ mod tests {
 
         // Status filter
         assert_eq!(
-            run(q(&|q| q.status = Some(ProjectStatus::Paused))),
+            run(q(&|q| q.hidden_statuses = ProjectQuery::only(ProjectStatus::Paused).hidden_statuses)),
             vec!["beta CLI"]
         );
 
@@ -682,7 +1009,7 @@ mod tests {
             sorted(&|q| {
                 q.technology = Some("Rust".into());
                 q.skill = Some("Graphics".into());
-                q.include_archived = false;
+                q.hidden_statuses = ProjectQuery::default().hidden_statuses;
             }),
             vec!["zeta engine"]
         );
@@ -777,20 +1104,85 @@ mod tests {
     }
 
     #[test]
+    fn sort_by_status_and_technology() {
+        let mut db = Database::open_in_memory().unwrap();
+        for (name, status, techs) in [
+            ("paused-go", ProjectStatus::Paused, &["Go"][..]),
+            ("active-rust", ProjectStatus::Active, &["Rust", "egui"][..]),
+            ("planned-none", ProjectStatus::Planned, &[][..]),
+            ("unset-c", ProjectStatus::Unset, &["C++"][..]),
+            ("active-go", ProjectStatus::Active, &["go"][..]),
+            ("done-rust", ProjectStatus::Complete, &["Rust"][..]),
+        ] {
+            let mut d = data(name, techs, &[]);
+            d.status = status;
+            db.create_project(&d).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let order = |sort| {
+            db.list_projects(&ProjectQuery {
+                sort,
+                ..Default::default()
+            })
+            .unwrap()
+            .into_iter()
+            .map(|p| p.name)
+            .collect::<Vec<_>>()
+        };
+        // Status: Active (newest first), Planned, Paused, Unset, Complete.
+        assert_eq!(
+            order(SortOrder::Status),
+            vec!["active-go", "active-rust", "planned-none", "paused-go", "unset-c", "done-rust"]
+        );
+        assert_eq!(ProjectQuery::default().sort, SortOrder::Status);
+        // Technology: by first tech alphabetically ("egui" for active-rust),
+        // then status, untagged last.
+        assert_eq!(
+            order(SortOrder::Technology),
+            vec!["unset-c", "active-rust", "active-go", "paused-go", "done-rust", "planned-none"]
+        );
+    }
+
+    #[test]
     fn set_status_changes_only_status() {
         let mut db = Database::open_in_memory().unwrap();
         let mut d = data("Imported", &["Rust"], &[]);
         d.status = ProjectStatus::Unset;
         let p = db.create_project(&d).unwrap();
-        let q = ProjectQuery {
-            status: Some(ProjectStatus::Unset),
-            ..Default::default()
-        };
+        let q = ProjectQuery::only(ProjectStatus::Unset);
         assert_eq!(db.list_projects(&q).unwrap().len(), 1);
         let updated = db.set_status(p.id, ProjectStatus::Active).unwrap();
         assert_eq!(updated.status, ProjectStatus::Active);
         assert_eq!(updated.technologies, vec!["Rust"]);
         assert!(db.list_projects(&q).unwrap().is_empty());
+    }
+
+    #[test]
+    fn favorites_filter_and_survive_edits() {
+        let mut db = Database::open_in_memory().unwrap();
+        let p = db.create_project(&data("Daily tool", &[], &[])).unwrap();
+        db.create_project(&data("Other", &[], &[])).unwrap();
+        assert!(!p.favorite);
+
+        let fav = db.set_favorite(p.id, true).unwrap();
+        assert!(fav.favorite);
+        assert_eq!(fav.updated_at, p.updated_at);
+
+        // Editing (or an import update) and changing status keep the flag.
+        db.update_project(p.id, &ProjectData::from(&fav)).unwrap();
+        db.set_status(p.id, ProjectStatus::Complete).unwrap();
+        let q = ProjectQuery {
+            favorites_only: true,
+            ..Default::default()
+        };
+        assert_eq!(names(&db.list_projects(&q).unwrap()), vec!["Daily tool"]);
+
+        db.set_favorite(p.id, false).unwrap();
+        assert!(db.list_projects(&q).unwrap().is_empty());
+        assert!(matches!(
+            db.set_favorite(42, true),
+            Err(DbError::NotFound(42))
+        ));
     }
 
     #[test]
@@ -816,6 +1208,7 @@ mod tests {
         assert_eq!(all[0].name, "Old");
         assert_eq!(all[0].status, ProjectStatus::Active);
         assert_eq!(all[0].group, None);
+        assert!(!all[0].favorite);
     }
 
     #[test]
@@ -827,5 +1220,209 @@ mod tests {
         assert_eq!(schema_version(&db.conn).unwrap(), SCHEMA_VERSION);
         // No backup is made when no migration is needed.
         assert!(!backup_path(&path, SCHEMA_VERSION).exists());
+    }
+
+    #[test]
+    fn migrating_v4_database_keeps_tags() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("projects.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.pragma_update(None, "foreign_keys", true).unwrap();
+            for sql in &MIGRATIONS[..4] {
+                conn.execute_batch(sql).unwrap();
+            }
+            conn.pragma_update(None, "user_version", 4).unwrap();
+            conn.execute_batch(
+                "INSERT INTO projects (id, name, status, created_at, updated_at)
+                     VALUES (7, 'Old', 'active', '2025-01-01T00:00:00Z', '2025-01-01T00:00:00Z');
+                 INSERT INTO tags (id, kind, name) VALUES (3, 'technology', 'Rust'), (9, 'skill', 'CLI');
+                 INSERT INTO project_tags VALUES (7, 3), (7, 9);",
+            )
+            .unwrap();
+            // The old schema refuses labels.
+            assert!(
+                conn.execute("INSERT INTO tags (kind, name) VALUES ('label', 'x')", [])
+                    .is_err()
+            );
+        }
+        let mut db = Database::open(&path).unwrap();
+        assert!(backup_path(&path, 4).exists());
+        let p = db.get_project(7).unwrap().unwrap();
+        assert_eq!(p.technologies, vec!["Rust"]);
+        assert_eq!(p.skills, vec!["CLI"]);
+        // Labels work now, and foreign keys are back on (cascades still apply).
+        db.add_tag(&[7], TagKind::Label, "jam").unwrap();
+        assert_eq!(db.get_project(7).unwrap().unwrap().labels, vec!["jam"]);
+        let fk: bool = db
+            .conn
+            .pragma_query_value(None, "foreign_keys", |r| r.get(0))
+            .unwrap();
+        assert!(fk);
+        let fk_errors: Option<String> = db
+            .conn
+            .query_row("PRAGMA foreign_key_check", [], |r| r.get(0))
+            .optional()
+            .unwrap();
+        assert_eq!(fk_errors, None);
+    }
+
+    #[test]
+    fn shelved_statuses_hidden_by_default() {
+        let mut db = Database::open_in_memory().unwrap();
+        for (name, status) in [
+            ("a", ProjectStatus::Active),
+            ("t", ProjectStatus::Tutorial),
+            ("x", ProjectStatus::Experiment),
+            ("b", ProjectStatus::Abandoned),
+            ("u", ProjectStatus::Unset),
+        ] {
+            let mut d = data(name, &[], &[]);
+            d.status = status;
+            db.create_project(&d).unwrap();
+        }
+        let listed = |q: &ProjectQuery| {
+            let mut n: Vec<String> =
+                db.list_projects(q).unwrap().into_iter().map(|p| p.name).collect();
+            n.sort();
+            n
+        };
+        assert_eq!(listed(&ProjectQuery::default()), vec!["a", "u"]);
+        assert_eq!(listed(&ProjectQuery::only(ProjectStatus::Tutorial)), vec!["t"]);
+        let mut q = ProjectQuery::default();
+        q.set_shown(ProjectStatus::Experiment, true);
+        q.set_shown(ProjectStatus::Active, false);
+        assert_eq!(listed(&q), vec!["u", "x"]);
+        let counts = db.status_counts().unwrap();
+        assert_eq!(counts[&ProjectStatus::Tutorial], 1);
+        assert_eq!(counts.get(&ProjectStatus::Paused), None);
+    }
+
+    #[test]
+    fn bulk_status_group_favorite_and_tags() {
+        let mut db = Database::open_in_memory().unwrap();
+        let a = db.create_project(&data("a", &["Rust"], &[])).unwrap();
+        let b = db.create_project(&data("b", &[], &[])).unwrap();
+        let c = db.create_project(&data("c", &[], &[])).unwrap();
+        let ab = [a.id, b.id];
+
+        assert_eq!(db.set_status_many(&ab, ProjectStatus::Tutorial).unwrap(), 2);
+        assert_eq!(db.set_status_many(&ab, ProjectStatus::Tutorial).unwrap(), 0);
+        assert_eq!(db.get_project(c.id).unwrap().unwrap().status, ProjectStatus::Planned);
+
+        assert_eq!(db.set_group_many(&ab, Some("Learning/Rust")).unwrap(), 2);
+        assert_eq!(db.list_groups().unwrap(), vec!["Learning/Rust"]);
+        assert_eq!(db.set_group_many(&ab, None).unwrap(), 2);
+        assert!(db.list_groups().unwrap().is_empty());
+
+        assert_eq!(db.set_favorite_many(&ab, true).unwrap(), 2);
+        let q = ProjectQuery {
+            favorites_only: true,
+            ..ProjectQuery::all()
+        };
+        assert_eq!(db.list_projects(&q).unwrap().len(), 2);
+
+        // Labels: added once per project, matched case-insensitively.
+        assert_eq!(db.add_tag(&[a.id, b.id, c.id], TagKind::Label, "Jam").unwrap(), 3);
+        assert_eq!(db.add_tag(&[a.id], TagKind::Label, "jam").unwrap(), 0);
+        assert_eq!(db.add_tag(&[a.id], TagKind::Label, "Tools").unwrap(), 1);
+        let a_now = db.get_project(a.id).unwrap().unwrap();
+        assert_eq!(a_now.labels, vec!["Jam", "Tools"]);
+        assert_eq!(a_now.technologies, vec!["Rust"]);
+        let jam = ProjectQuery {
+            label: Some("JAM".into()),
+            ..ProjectQuery::all()
+        };
+        assert_eq!(db.list_projects(&jam).unwrap().len(), 3);
+
+        assert_eq!(db.remove_tag(&ab, TagKind::Label, "jam").unwrap(), 2);
+        assert_eq!(names(&db.list_projects(&jam).unwrap()), vec!["c"]);
+        assert_eq!(db.remove_tag(&[c.id], TagKind::Label, "Jam").unwrap(), 1);
+        assert_eq!(db.list_tags(TagKind::Label).unwrap(), vec!["Tools"]);
+
+        // A technology added in bulk, and editing keeps labels.
+        db.add_tag(&[b.id], TagKind::Technology, "Godot").unwrap();
+        let b_now = db.get_project(b.id).unwrap().unwrap();
+        assert_eq!(b_now.technologies, vec!["Godot"]);
+        let a_now = db.get_project(a.id).unwrap().unwrap();
+        let a_edit = db.update_project(a.id, &ProjectData::from(&a_now)).unwrap();
+        assert_eq!(a_edit.labels, vec!["Tools"]);
+    }
+
+    #[test]
+    fn merge_archives_and_labels_the_others() {
+        let mut db = Database::open_in_memory().unwrap();
+        let keep = db.create_project(&data("tracker", &["Rust"], &[])).unwrap();
+        let old = db.create_project(&data("tracker-old", &["SQLite"], &[])).unwrap();
+        let other = db.get_project(old.id).unwrap().unwrap();
+        let merged = crate::dupes::merge_into(&keep, &[&other]);
+        let kept = db.merge_projects(keep.id, &merged, &[keep.id, old.id]).unwrap();
+        assert_eq!(kept.technologies, vec!["Rust", "SQLite"]);
+        assert_eq!(kept.status, ProjectStatus::Planned);
+        let old = db.get_project(old.id).unwrap().unwrap();
+        assert_eq!(old.status, ProjectStatus::Archived);
+        assert_eq!(old.labels, vec![DUPLICATE_LABEL]);
+        // Atomic: a missing project leaves everything as it was.
+        assert!(matches!(
+            db.merge_projects(keep.id, &ProjectData::named("changed"), &[999]),
+            Err(DbError::NotFound(999))
+        ));
+        assert_eq!(db.get_project(keep.id).unwrap().unwrap().name, "tracker");
+    }
+
+    #[test]
+    fn rename_group_moves_nested_groups_and_merges() {
+        let mut db = Database::open_in_memory().unwrap();
+        for (name, group) in [
+            ("a", Some("Rust/Tinkerng")),
+            ("b", Some("rust/tinkerng/Deep")),
+            ("c", Some("Rust/Tinkering")),
+            ("d", Some("Rust/Tinkerngs")),
+            ("e", None),
+        ] {
+            let mut d = data(name, &[], &[]);
+            d.group = group.map(Into::into);
+            db.create_project(&d).unwrap();
+        }
+        let before = db.list_projects(&all()).unwrap();
+        assert_eq!(db.rename_group("Rust/Tinkerng", "Rust/Tinkering").unwrap(), 2);
+        assert_eq!(
+            db.list_groups().unwrap(),
+            vec!["Rust/Tinkering", "Rust/Tinkering/Deep", "Rust/Tinkerngs"]
+        );
+        // Not an edit: last-modified times stay.
+        let after = db.list_projects(&all()).unwrap();
+        for p in &after {
+            let old = before.iter().find(|b| b.id == p.id).unwrap();
+            assert_eq!(p.updated_at, old.updated_at);
+        }
+        // A top-level rename carries everything below it.
+        assert_eq!(db.rename_group("rust", "Rust Projects").unwrap(), 4);
+        assert_eq!(db.rename_group("nothing", "x").unwrap(), 0);
+        assert!(db.list_groups().unwrap().iter().all(|g| g.starts_with("Rust Projects/")));
+    }
+
+    #[test]
+    fn rename_tag_renames_or_merges() {
+        let mut db = Database::open_in_memory().unwrap();
+        let a = db.create_project(&data("a", &["Rsut"], &[])).unwrap();
+        let b = db.create_project(&data("b", &["Rust", "Rsut"], &[])).unwrap();
+        db.create_project(&data("c", &["Godot"], &[])).unwrap();
+
+        // Merging into an existing tag: b keeps a single Rust.
+        assert_eq!(db.rename_tag(TagKind::Technology, "rsut", "Rust").unwrap(), 2);
+        assert_eq!(db.get_project(a.id).unwrap().unwrap().technologies, vec!["Rust"]);
+        assert_eq!(db.get_project(b.id).unwrap().unwrap().technologies, vec!["Rust"]);
+        assert_eq!(db.list_tags(TagKind::Technology).unwrap(), vec!["Godot", "Rust"]);
+
+        // Capitalization only.
+        assert_eq!(db.rename_tag(TagKind::Technology, "godot", "GODOT").unwrap(), 1);
+        assert_eq!(db.list_tags(TagKind::Technology).unwrap(), vec!["GODOT", "Rust"]);
+
+        // Kinds are separate, and a missing tag is a no-op.
+        assert_eq!(db.rename_tag(TagKind::Label, "Rust", "x").unwrap(), 0);
+        db.add_tag(&[a.id], TagKind::Label, "jam").unwrap();
+        assert_eq!(db.rename_tag(TagKind::Label, "jam", "Game jam").unwrap(), 1);
+        assert_eq!(db.get_project(a.id).unwrap().unwrap().labels, vec!["Game jam"]);
     }
 }

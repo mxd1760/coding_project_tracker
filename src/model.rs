@@ -10,7 +10,7 @@ use std::fmt;
 ///
 /// Stored in the database as the lowercase string from [`ProjectStatus::as_str`],
 /// so new variants can be added later without rewriting existing rows.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ProjectStatus {
     /// No status chosen yet (e.g. a freshly imported project).
@@ -20,26 +20,60 @@ pub enum ProjectStatus {
     Paused,
     Complete,
     Archived,
+    /// Stopped for good.
+    Abandoned,
+    /// Followed a tutorial, course or book.
+    Tutorial,
+    /// A test, sandbox or throwaway prototype.
+    Experiment,
 }
 
 impl ProjectStatus {
-    pub const ALL: [ProjectStatus; 6] = [
+    pub const ALL: [ProjectStatus; 9] = [
         ProjectStatus::Unset,
         ProjectStatus::Planned,
         ProjectStatus::Active,
         ProjectStatus::Paused,
         ProjectStatus::Complete,
         ProjectStatus::Archived,
+        ProjectStatus::Abandoned,
+        ProjectStatus::Tutorial,
+        ProjectStatus::Experiment,
     ];
 
-    /// Statuses a user actively picks (everything except `Unset`).
-    pub const ASSIGNABLE: [ProjectStatus; 5] = [
+    /// Statuses a user actively picks (everything except `Unset`), in the
+    /// order of the 1–8 keyboard shortcuts. Keep the first five where they
+    /// are: people learn the keys.
+    pub const ASSIGNABLE: [ProjectStatus; 8] = [
         ProjectStatus::Planned,
         ProjectStatus::Active,
         ProjectStatus::Paused,
         ProjectStatus::Complete,
         ProjectStatus::Archived,
+        ProjectStatus::Abandoned,
+        ProjectStatus::Tutorial,
+        ProjectStatus::Experiment,
     ];
+
+    /// Statuses hidden from the list by default: projects put away rather
+    /// than worked on.
+    pub const SHELVED: [ProjectStatus; 4] = [
+        ProjectStatus::Archived,
+        ProjectStatus::Abandoned,
+        ProjectStatus::Tutorial,
+        ProjectStatus::Experiment,
+    ];
+
+    /// Every status in [`ProjectStatus::sort_rank`] order.
+    pub fn by_rank() -> [ProjectStatus; 9] {
+        let mut all = Self::ALL;
+        all.sort_by_key(|s| s.sort_rank());
+        all
+    }
+
+    pub fn is_shelved(self) -> bool {
+        Self::SHELVED.contains(&self)
+    }
 
     /// Stable identifier used for storage.
     pub fn as_str(self) -> &'static str {
@@ -50,6 +84,9 @@ impl ProjectStatus {
             ProjectStatus::Paused => "paused",
             ProjectStatus::Complete => "complete",
             ProjectStatus::Archived => "archived",
+            ProjectStatus::Abandoned => "abandoned",
+            ProjectStatus::Tutorial => "tutorial",
+            ProjectStatus::Experiment => "experiment",
         }
     }
 
@@ -65,6 +102,9 @@ impl ProjectStatus {
             ProjectStatus::Paused => "Paused",
             ProjectStatus::Complete => "Complete",
             ProjectStatus::Archived => "Archived",
+            ProjectStatus::Abandoned => "Abandoned",
+            ProjectStatus::Tutorial => "Tutorial",
+            ProjectStatus::Experiment => "Experiment",
         }
     }
 
@@ -76,6 +116,9 @@ impl ProjectStatus {
             ProjectStatus::Paused => "Intentionally on hold",
             ProjectStatus::Complete => "Meets its intended goals",
             ProjectStatus::Archived => "No longer actively maintained",
+            ProjectStatus::Abandoned => "Stopped for good; won't be picked up again",
+            ProjectStatus::Tutorial => "Followed a tutorial, course or book; kept for reference",
+            ProjectStatus::Experiment => "A test, sandbox or throwaway prototype",
         }
     }
 }
@@ -86,23 +129,44 @@ impl fmt::Display for ProjectStatus {
     }
 }
 
-/// The two kinds of tag a project can carry. "Rust" is a technology;
-/// "systems programming" is a skill.
+/// The kinds of tag a project can carry. "Rust" is a technology; "systems
+/// programming" is a skill; a label is any user-defined collection such as
+/// "game jam" or "maybe duplicate". Unlike its single folder `group`, a
+/// project can have any number of labels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TagKind {
     Technology,
     Skill,
+    Label,
 }
 
 impl TagKind {
+    pub const ALL: [TagKind; 3] = [TagKind::Technology, TagKind::Skill, TagKind::Label];
+
     pub fn as_str(self) -> &'static str {
         match self {
             TagKind::Technology => "technology",
             TagKind::Skill => "skill",
+            TagKind::Label => "label",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|k| k.as_str() == s)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            TagKind::Technology => "Technology",
+            TagKind::Skill => "Skill",
+            TagKind::Label => "Label",
         }
     }
 }
+
+/// Label given to the projects folded into another by a duplicate merge.
+pub const DUPLICATE_LABEL: &str = "duplicate";
 
 /// A saved project.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -117,7 +181,14 @@ pub struct Project {
     pub status: ProjectStatus,
     pub technologies: Vec<String>,
     pub skills: Vec<String>,
+    /// User-defined collections; see [`TagKind::Label`].
+    pub labels: Vec<String>,
     pub next_action: Option<String>,
+    /// Shell command that runs the project, executed in `local_dir`.
+    pub run_command: Option<String>,
+    /// A program the user runs regularly. Independent of `status`, and changed only
+    /// by `Database::set_favorite`, so edits and imports never touch it.
+    pub favorite: bool,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -134,7 +205,10 @@ pub struct ProjectData {
     pub status: ProjectStatus,
     pub technologies: Vec<String>,
     pub skills: Vec<String>,
+    /// User-defined collections; see [`TagKind::Label`].
+    pub labels: Vec<String>,
     pub next_action: Option<String>,
+    pub run_command: Option<String>,
 }
 
 impl ProjectData {
@@ -149,7 +223,9 @@ impl ProjectData {
             status: ProjectStatus::Planned,
             technologies: Vec::new(),
             skills: Vec::new(),
+            labels: Vec::new(),
             next_action: None,
+            run_command: None,
         }
     }
 }
@@ -165,7 +241,9 @@ impl From<&Project> for ProjectData {
             status: p.status,
             technologies: p.technologies.clone(),
             skills: p.skills.clone(),
+            labels: p.labels.clone(),
             next_action: p.next_action.clone(),
+            run_command: p.run_command.clone(),
         }
     }
 }
@@ -187,7 +265,10 @@ pub struct ProjectForm {
     pub technologies: String,
     /// Comma-separated.
     pub skills: String,
+    /// Comma-separated.
+    pub labels: String,
     pub next_action: String,
+    pub run_command: String,
 }
 
 impl ProjectForm {
@@ -201,7 +282,9 @@ impl ProjectForm {
             status: Some(p.status),
             technologies: p.technologies.join(", "),
             skills: p.skills.join(", "),
+            labels: p.labels.join(", "),
             next_action: p.next_action.clone().unwrap_or_default(),
+            run_command: p.run_command.clone().unwrap_or_default(),
         }
     }
 
@@ -243,6 +326,13 @@ impl ProjectForm {
                 Vec::new()
             }
         };
+        let labels = match parse_tags(&self.labels) {
+            Ok(t) => t,
+            Err(e) => {
+                errors.push(format!("Labels: {e}"));
+                Vec::new()
+            }
+        };
 
         if !errors.is_empty() {
             return Err(errors);
@@ -257,7 +347,9 @@ impl ProjectForm {
             status: self.status.unwrap_or(ProjectStatus::Planned),
             technologies,
             skills,
+            labels,
             next_action: non_empty(&self.next_action),
+            run_command: non_empty(&self.run_command),
         })
     }
 }
@@ -293,6 +385,62 @@ pub fn groups_with_ancestors(groups: &[String]) -> Vec<String> {
     }
     out.sort_by_key(|s| s.to_lowercase());
     out
+}
+
+/// What a text field with suggestions holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SuggestMode {
+    /// One value, such as a group path. A suggestion replaces the text.
+    Whole,
+    /// A comma-separated tag list. Suggestions complete the last entry.
+    List,
+}
+
+/// Existing values that match what's being typed: case-insensitive
+/// substring matches, those starting with the typed text first, otherwise in
+/// `options` order. With nothing typed, every option. Leaves out an exact
+/// match (nothing to complete) and, in a list, tags already in it.
+pub fn suggestions(text: &str, options: &[String], mode: SuggestMode) -> Vec<String> {
+    let (query, taken) = match mode {
+        SuggestMode::Whole => (text.trim(), Vec::new()),
+        SuggestMode::List => {
+            let (done, last) = text.rsplit_once(',').unwrap_or(("", text));
+            let taken: Vec<String> = parse_tags(done)
+                .unwrap_or_default()
+                .iter()
+                .map(|t| t.to_lowercase())
+                .collect();
+            (last.trim(), taken)
+        }
+    };
+    let query = query.to_lowercase();
+    let mut starts = Vec::new();
+    let mut contains = Vec::new();
+    for option in options {
+        let lower = option.to_lowercase();
+        if lower == query || taken.contains(&lower) {
+            continue;
+        }
+        if lower.starts_with(&query) {
+            starts.push(option.clone());
+        } else if lower.contains(&query) {
+            contains.push(option.clone());
+        }
+    }
+    starts.extend(contains);
+    starts
+}
+
+/// `text` with `choice` accepted. In a list, the entry being typed is
+/// replaced and ", " is appended, ready for the next one.
+pub fn apply_suggestion(text: &str, choice: &str, mode: SuggestMode) -> String {
+    match mode {
+        SuggestMode::Whole => choice.to_string(),
+        SuggestMode::List => match text.rsplit_once(',') {
+            Some((done, _)) => format!("{}, {choice}, ", done.trim_end()),
+            None => format!("{choice}, "),
+        },
+    }
 }
 
 /// Empty input means "no URL". Otherwise require an http(s) URL with a host
@@ -341,37 +489,129 @@ pub fn parse_tags(input: &str) -> Result<Vec<String>, String> {
 /// How to order the project list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SortOrder {
+    /// By [`ProjectStatus::sort_rank`] (Active, Planned, Paused, Unset, ...);
+    /// most recently modified first within each status.
     #[default]
+    Status,
     LastModified,
     Name,
+    /// Alphabetically by the project's first technology (projects without one
+    /// last), then by status.
+    Technology,
 }
 
 impl SortOrder {
+    pub const ALL: [SortOrder; 4] = [
+        SortOrder::Status,
+        SortOrder::LastModified,
+        SortOrder::Name,
+        SortOrder::Technology,
+    ];
+
     pub fn label(self) -> &'static str {
         match self {
+            SortOrder::Status => "Status (active first)",
             SortOrder::LastModified => "Last modified",
             SortOrder::Name => "Name",
+            SortOrder::Technology => "Technology",
+        }
+    }
+}
+
+impl ProjectStatus {
+    /// Position when sorting by status: what you're working on comes first,
+    /// then what's undecided or done, then what's been put away.
+    pub fn sort_rank(self) -> u8 {
+        match self {
+            ProjectStatus::Active => 0,
+            ProjectStatus::Planned => 1,
+            ProjectStatus::Paused => 2,
+            ProjectStatus::Unset => 3,
+            ProjectStatus::Complete => 4,
+            ProjectStatus::Experiment => 5,
+            ProjectStatus::Tutorial => 6,
+            ProjectStatus::Abandoned => 7,
+            ProjectStatus::Archived => 8,
         }
     }
 }
 
 /// Search, filter and sort options for listing projects.
-/// The default lists every non-archived project, most recently modified first.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// The default hides shelved projects ([`ProjectStatus::SHELVED`]) and lists
+/// the rest active-first.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectQuery {
     /// Case-insensitive substring match on name or description. Empty = no filter.
     pub text: String,
-    /// Only this status. When set, `include_archived` is ignored.
-    pub status: Option<ProjectStatus>,
-    /// When no status is selected, whether archived projects are listed.
-    pub include_archived: bool,
+    /// Statuses left out of the list.
+    pub hidden_statuses: Vec<ProjectStatus>,
     /// Only projects tagged with this technology (case-insensitive).
     pub technology: Option<String>,
     /// Only projects tagged with this skill (case-insensitive).
     pub skill: Option<String>,
+    /// Only projects with this label (case-insensitive).
+    pub label: Option<String>,
     /// Only projects in this group or a group nested inside it (case-insensitive).
     pub group: Option<String>,
+    pub favorites_only: bool,
     pub sort: SortOrder,
+}
+
+impl Default for ProjectQuery {
+    fn default() -> Self {
+        ProjectQuery {
+            text: String::new(),
+            hidden_statuses: ProjectStatus::SHELVED.to_vec(),
+            technology: None,
+            skill: None,
+            label: None,
+            group: None,
+            favorites_only: false,
+            sort: SortOrder::default(),
+        }
+    }
+}
+
+impl ProjectQuery {
+    /// Every project, whatever its status.
+    pub fn all() -> Self {
+        ProjectQuery {
+            hidden_statuses: Vec::new(),
+            ..Default::default()
+        }
+    }
+
+    /// Only projects with `status`.
+    pub fn only(status: ProjectStatus) -> Self {
+        ProjectQuery {
+            hidden_statuses: ProjectStatus::ALL
+                .into_iter()
+                .filter(|s| *s != status)
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    pub fn shows(&self, status: ProjectStatus) -> bool {
+        !self.hidden_statuses.contains(&status)
+    }
+
+    /// Show or hide one status.
+    pub fn set_shown(&mut self, status: ProjectStatus, shown: bool) {
+        self.hidden_statuses.retain(|s| *s != status);
+        if !shown {
+            self.hidden_statuses.push(status);
+            self.hidden_statuses.sort();
+        }
+    }
+
+    pub fn tag_filter_mut(&mut self, kind: TagKind) -> &mut Option<String> {
+        match kind {
+            TagKind::Technology => &mut self.technology,
+            TagKind::Skill => &mut self.skill,
+            TagKind::Label => &mut self.label,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -385,6 +625,78 @@ mod tests {
         }
         assert_eq!(ProjectStatus::parse("bogus"), None);
         assert!(!ProjectStatus::ASSIGNABLE.contains(&ProjectStatus::Unset));
+        let mut ranks: Vec<u8> = ProjectStatus::ALL.iter().map(|s| s.sort_rank()).collect();
+        ranks.sort();
+        ranks.dedup();
+        assert_eq!(ranks.len(), ProjectStatus::ALL.len(), "ranks must be distinct");
+        assert_eq!(ProjectStatus::Active.sort_rank(), 0);
+        assert_eq!(ProjectStatus::by_rank()[0], ProjectStatus::Active);
+        assert!(ProjectStatus::SHELVED.iter().all(|s| s.is_shelved()));
+        assert!(!ProjectStatus::Unset.is_shelved());
+        // The first five shortcut keys must not move.
+        assert_eq!(
+            ProjectStatus::ASSIGNABLE[..5],
+            [
+                ProjectStatus::Planned,
+                ProjectStatus::Active,
+                ProjectStatus::Paused,
+                ProjectStatus::Complete,
+                ProjectStatus::Archived
+            ]
+        );
+        for kind in TagKind::ALL {
+            assert_eq!(TagKind::parse(kind.as_str()), Some(kind));
+        }
+    }
+
+    #[test]
+    fn suggestions_complete_values_and_lists() {
+        let opts: Vec<String> = ["egui", "Godot", "Rust", "rust-analyzer", "Trusty"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let whole = |t: &str| suggestions(t, &opts, SuggestMode::Whole);
+        assert_eq!(whole("").len(), 5);
+        // Prefix matches first, then other substring matches.
+        assert_eq!(whole("RU"), vec!["Rust", "rust-analyzer", "Trusty"]);
+        // An exact match has nothing left to complete.
+        assert_eq!(whole("rust"), vec!["rust-analyzer", "Trusty"]);
+        assert!(whole("zig").is_empty());
+
+        let list = |t: &str| suggestions(t, &opts, SuggestMode::List);
+        assert_eq!(list("Godot, ru"), vec!["Rust", "rust-analyzer", "Trusty"]);
+        // Tags already in the list aren't offered again.
+        assert_eq!(list("rust, egui, "), vec!["Godot", "rust-analyzer", "Trusty"]);
+
+        assert_eq!(apply_suggestion("x", "Rust/Games", SuggestMode::Whole), "Rust/Games");
+        assert_eq!(apply_suggestion("eg", "egui", SuggestMode::List), "egui, ");
+        assert_eq!(
+            apply_suggestion("Rust ,  go", "Godot", SuggestMode::List),
+            "Rust, Godot, "
+        );
+        // The result parses back cleanly.
+        assert_eq!(parse_tags("Rust, Godot, ").unwrap(), vec!["Rust", "Godot"]);
+    }
+
+    #[test]
+    fn query_status_visibility() {
+        let q = ProjectQuery::default();
+        assert!(q.shows(ProjectStatus::Active) && q.shows(ProjectStatus::Unset));
+        assert!(!q.shows(ProjectStatus::Tutorial) && !q.shows(ProjectStatus::Archived));
+
+        let only = ProjectQuery::only(ProjectStatus::Paused);
+        assert_eq!(
+            ProjectStatus::ALL.iter().filter(|s| only.shows(**s)).count(),
+            1
+        );
+        assert!(only.shows(ProjectStatus::Paused));
+
+        let mut q = ProjectQuery::all();
+        q.set_shown(ProjectStatus::Active, false);
+        q.set_shown(ProjectStatus::Active, false);
+        assert_eq!(q.hidden_statuses, vec![ProjectStatus::Active]);
+        q.set_shown(ProjectStatus::Active, true);
+        assert!(q.hidden_statuses.is_empty());
     }
 
     #[test]
@@ -444,7 +756,9 @@ mod tests {
             status: Some(ProjectStatus::Active),
             technologies: "Rust, SQLite".into(),
             skills: "GUI design".into(),
+            labels: "tools, daily".into(),
             next_action: "".into(),
+            run_command: "  cargo run  ".into(),
         };
         let data = form.validate().unwrap();
         assert_eq!(data.name, "Tracker");
@@ -453,9 +767,11 @@ mod tests {
         assert_eq!(data.local_dir, None);
         assert_eq!(data.group.as_deref(), Some("Rust/Tinkering Projects"));
         assert_eq!(data.next_action, None);
+        assert_eq!(data.run_command.as_deref(), Some("cargo run"));
         assert_eq!(data.status, ProjectStatus::Active);
         assert_eq!(data.technologies, vec!["Rust", "SQLite"]);
         assert_eq!(data.skills, vec!["GUI design"]);
+        assert_eq!(data.labels, vec!["tools", "daily"]);
     }
 
     #[test]
@@ -471,7 +787,10 @@ mod tests {
             status: ProjectStatus::Paused,
             technologies: vec!["Rust".into(), "egui".into()],
             skills: vec!["Testing".into()],
+            labels: vec!["Jam".into()],
             next_action: Some("Write docs".into()),
+            run_command: Some("cargo run --release".into()),
+            favorite: false,
             created_at: now,
             updated_at: now,
         };

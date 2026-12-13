@@ -3,8 +3,8 @@
 
 use crate::import::Candidate;
 use chrono::{DateTime, Utc};
+use crate::launch::quiet_command;
 use serde::Deserialize;
-use std::process::Command;
 
 const FIELDS: &str = "name,nameWithOwner,description,url,isArchived,isFork,pushedAt,primaryLanguage";
 
@@ -30,19 +30,6 @@ struct GhLanguage {
     name: String,
 }
 
-/// A `Command` that won't flash a console window when run from the GUI on Windows.
-pub fn quiet_command(program: &str) -> Command {
-    #[allow(unused_mut)]
-    let mut cmd = Command::new(program);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-    cmd
-}
-
 /// Repositories owned by the account `gh` is signed in to.
 pub fn fetch_repos() -> Result<Vec<Candidate>, String> {
     let output = quiet_command("gh")
@@ -65,6 +52,20 @@ pub fn fetch_repos() -> Result<Vec<Candidate>, String> {
         ));
     }
     parse_repo_list(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// The login of the account `gh` is signed in to.
+pub fn current_login() -> Result<String, String> {
+    let output = quiet_command("gh")
+        .args(["api", "user", "--jq", ".login"])
+        .output()
+        .map_err(|e| format!("Could not run gh: {e}"))?;
+    let login = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if output.status.success() && !login.is_empty() {
+        Ok(login)
+    } else {
+        Err(String::from_utf8_lossy(&output.stderr).trim().to_string())
+    }
 }
 
 /// Parse `gh repo list --json ...` output.

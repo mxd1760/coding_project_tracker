@@ -4,6 +4,7 @@ mod app;
 
 use eframe::egui;
 use project_tracker::db::Database;
+use project_tracker::icon;
 use std::path::PathBuf;
 
 const APP_NAME: &str = "Project Tracker";
@@ -25,7 +26,12 @@ fn main() -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_title(APP_NAME)
             .with_inner_size([1100.0, 700.0])
-            .with_min_inner_size([700.0, 400.0]),
+            .with_min_inner_size([700.0, 400.0])
+            .with_icon(std::sync::Arc::new(egui::IconData {
+                rgba: icon::render(),
+                width: icon::SIZE,
+                height: icon::SIZE,
+            })),
         ..Default::default()
     };
 
