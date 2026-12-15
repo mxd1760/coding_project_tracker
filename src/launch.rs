@@ -238,6 +238,7 @@ mod tests {
             next_action: None,
             run_command: run.map(Into::into),
             favorite: false,
+            purpose: Default::default(),
             created_at: Utc::now(),
             updated_at: Utc::now(),
         }

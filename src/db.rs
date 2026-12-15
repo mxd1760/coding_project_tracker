@@ -1,7 +1,8 @@
 //! SQLite persistence. All SQL in the application lives in this module.
 
 use crate::model::{
-    DUPLICATE_LABEL, Project, ProjectData, ProjectQuery, ProjectStatus, SortOrder, TagKind,
+    DUPLICATE_LABEL, Project, ProjectData, ProjectQuery, ProjectStatus, Purpose, SortOrder,
+    TagKind,
 };
 use std::collections::HashMap;
 use chrono::{DateTime, Utc};
@@ -71,6 +72,21 @@ const MIGRATIONS: &[&str] = &[
     INSERT INTO tags_v5 (id, kind, name) SELECT id, kind, name FROM tags;
     DROP TABLE tags;
     ALTER TABLE tags_v5 RENAME TO tags;
+    "#,
+    // v6: a project's purpose (showcase / workshop / undecided), and the
+    // statuses "tutorial" and "experiment" become labels of the same name.
+    // Those projects become Archived (still hidden by default, as before)
+    // and Workshop. `updated_at` is left alone: nothing about them changed.
+    r#"
+    ALTER TABLE projects ADD COLUMN purpose TEXT NOT NULL DEFAULT 'undecided';
+    INSERT OR IGNORE INTO tags (kind, name)
+        SELECT DISTINCT 'label', status FROM projects WHERE status IN ('tutorial', 'experiment');
+    INSERT OR IGNORE INTO project_tags (project_id, tag_id)
+        SELECT p.id, t.id FROM projects p
+        JOIN tags t ON t.kind = 'label' AND t.name = p.status
+        WHERE p.status IN ('tutorial', 'experiment');
+    UPDATE projects SET status = 'archived', purpose = 'workshop'
+        WHERE status IN ('tutorial', 'experiment');
     "#,
 ];
 
@@ -142,9 +158,23 @@ impl ToSql for TagKind {
     }
 }
 
+impl ToSql for Purpose {
+    fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
+        Ok(ToSqlOutput::from(self.as_str()))
+    }
+}
+
+impl FromSql for Purpose {
+    fn column_result(value: ValueRef<'_>) -> FromSqlResult<Self> {
+        let s = value.as_str()?;
+        // Written by a newer version of the app: treat as not decided.
+        Ok(Purpose::parse(s).unwrap_or_default())
+    }
+}
+
 const PROJECT_COLUMNS: &str = "p.id, p.name, p.description, p.repo_url, p.local_dir, p.status, \
                                p.next_action, p.created_at, p.updated_at, p.group_path, \
-                               p.run_command, p.favorite";
+                               p.run_command, p.favorite, p.purpose";
 
 pub struct Database {
     conn: Connection,
@@ -336,6 +366,22 @@ impl Database {
         Ok(changed)
     }
 
+    /// Set the purpose of every project in `ids`. Like favorites, this is a
+    /// judgment about the project rather than a change to it, so `updated_at`
+    /// is left alone. Returns how many changed.
+    pub fn set_purpose_many(&mut self, ids: &[i64], purpose: Purpose) -> DbResult<usize> {
+        let tx = self.conn.transaction()?;
+        let mut changed = 0;
+        for id in ids {
+            changed += tx.execute(
+                "UPDATE projects SET purpose = ?1 WHERE id = ?2 AND purpose <> ?1",
+                params![purpose, id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(changed)
+    }
+
     /// Add the tag `name` of `kind` to every project in `ids`. Returns how many
     /// projects didn't have it yet.
     pub fn add_tag(&mut self, ids: &[i64], kind: TagKind, name: &str) -> DbResult<usize> {
@@ -476,6 +522,24 @@ impl Database {
             }
             link_tag(&tx, id, TagKind::Label, DUPLICATE_LABEL)?;
         }
+        // An undecided keeper takes the others' purpose (Showcase wins).
+        let purpose_of = |id: i64| -> DbResult<Purpose> {
+            Ok(tx.query_row("SELECT purpose FROM projects WHERE id = ?1", [id], |r| r.get(0))?)
+        };
+        if purpose_of(keeper)? == Purpose::Undecided {
+            let mut best = Purpose::Undecided;
+            for &id in others {
+                match purpose_of(id)? {
+                    Purpose::Showcase => best = Purpose::Showcase,
+                    Purpose::Workshop if best == Purpose::Undecided => best = Purpose::Workshop,
+                    _ => {}
+                }
+            }
+            tx.execute(
+                "UPDATE projects SET purpose = ?1 WHERE id = ?2",
+                params![best, keeper],
+            )?;
+        }
         tx.commit()?;
         self.get_project(keeper)?.ok_or(DbError::NotFound(keeper))
     }
@@ -488,6 +552,19 @@ impl Database {
         let counts = stmt
             .query_map([], |r| Ok((r.get::<_, ProjectStatus>(0)?, r.get::<_, i64>(1)? as usize)))?
             .collect::<Result<HashMap<_, _>, _>>()?;
+        Ok(counts)
+    }
+
+    /// How many projects have each purpose (ignoring every filter).
+    pub fn purpose_counts(&self) -> DbResult<HashMap<Purpose, usize>> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT purpose, COUNT(*) FROM projects GROUP BY purpose")?;
+        let mut counts = HashMap::new();
+        for row in stmt.query_map([], |r| Ok((r.get::<_, Purpose>(0)?, r.get::<_, i64>(1)?)))? {
+            let (purpose, n) = row?;
+            *counts.entry(purpose).or_insert(0) += n as usize;
+        }
         Ok(counts)
     }
 
@@ -537,6 +614,14 @@ impl Database {
 
         if query.favorites_only {
             sql.push_str(" AND p.favorite");
+        }
+
+        if !query.hidden_purposes.is_empty() {
+            let marks = vec!["?"; query.hidden_purposes.len()].join(", ");
+            sql.push_str(&format!(" AND p.purpose NOT IN ({marks})"));
+            for p in &query.hidden_purposes {
+                args.push(Value::Text(p.as_str().into()));
+            }
         }
 
         let status_rank = status_rank_sql();
@@ -668,6 +753,7 @@ fn project_from_row(row: &Row<'_>) -> rusqlite::Result<Project> {
         group: row.get(9)?,
         run_command: row.get(10)?,
         favorite: row.get(11)?,
+        purpose: row.get(12)?,
         technologies: Vec::new(),
         skills: Vec::new(),
         labels: Vec::new(),
@@ -1267,13 +1353,107 @@ mod tests {
         assert_eq!(fk_errors, None);
     }
 
+
+    #[test]
+    fn purpose_filters_counts_and_survives_edits() {
+        let mut db = Database::open_in_memory().unwrap();
+        let a = db.create_project(&data("a", &[], &[])).unwrap();
+        let b = db.create_project(&data("b", &[], &[])).unwrap();
+        db.create_project(&data("c", &[], &[])).unwrap();
+        assert_eq!(a.purpose, Purpose::Undecided);
+
+        assert_eq!(db.set_purpose_many(&[a.id], Purpose::Showcase).unwrap(), 1);
+        assert_eq!(db.set_purpose_many(&[a.id, b.id], Purpose::Showcase).unwrap(), 1);
+        assert_eq!(db.set_purpose_many(&[b.id], Purpose::Workshop).unwrap(), 1);
+        let a_now = db.get_project(a.id).unwrap().unwrap();
+        assert_eq!(a_now.purpose, Purpose::Showcase);
+        // A judgment about the project, not an edit of it.
+        assert_eq!(a_now.updated_at, a.updated_at);
+
+        // Edits and status changes keep it.
+        db.update_project(a.id, &ProjectData::from(&a_now)).unwrap();
+        db.set_status(a.id, ProjectStatus::Complete).unwrap();
+        assert_eq!(db.get_project(a.id).unwrap().unwrap().purpose, Purpose::Showcase);
+
+        let counts = db.purpose_counts().unwrap();
+        assert_eq!(counts[&Purpose::Showcase], 1);
+        assert_eq!(counts[&Purpose::Workshop], 1);
+        assert_eq!(counts[&Purpose::Undecided], 1);
+
+        let mut q = all();
+        q.set_purpose_shown(Purpose::Workshop, false);
+        q.set_purpose_shown(Purpose::Undecided, false);
+        let names: Vec<String> =
+            db.list_projects(&q).unwrap().into_iter().map(|p| p.name).collect();
+        assert_eq!(names, vec!["a"]);
+    }
+
+    #[test]
+    fn merge_gives_an_undecided_keeper_the_others_purpose() {
+        let mut db = Database::open_in_memory().unwrap();
+        let k = db.create_project(&data("keep", &[], &[])).unwrap();
+        let w = db.create_project(&data("w", &[], &[])).unwrap();
+        let s = db.create_project(&data("s", &[], &[])).unwrap();
+        db.set_purpose_many(&[w.id], Purpose::Workshop).unwrap();
+        db.set_purpose_many(&[s.id], Purpose::Showcase).unwrap();
+        let merged = db
+            .merge_projects(k.id, &ProjectData::from(&k), &[w.id, s.id])
+            .unwrap();
+        assert_eq!(merged.purpose, Purpose::Showcase);
+    }
+
+    #[test]
+    fn migrating_v5_turns_tutorial_and_experiment_into_labels() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("projects.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            for sql in &MIGRATIONS[..5] {
+                conn.execute_batch(sql).unwrap();
+            }
+            conn.pragma_update(None, "user_version", 5).unwrap();
+            conn.execute_batch(
+                "INSERT INTO projects (id, name, status, created_at, updated_at) VALUES
+                     (1, 'Book', 'tutorial', '2025-01-01T00:00:00Z', '2025-01-01T00:00:00Z'),
+                     (2, 'Toy', 'experiment', '2025-01-01T00:00:00Z', '2025-01-01T00:00:00Z'),
+                     (3, 'Real', 'active', '2025-01-01T00:00:00Z', '2025-01-01T00:00:00Z'),
+                     (4, 'Course', 'tutorial', '2025-01-01T00:00:00Z', '2025-01-01T00:00:00Z');
+                 -- A label spelled differently already exists: reuse it.
+                 INSERT INTO tags (id, kind, name) VALUES (5, 'label', 'Tutorial'), (6, 'technology', 'Rust');
+                 INSERT INTO project_tags VALUES (4, 5), (1, 6);",
+            )
+            .unwrap();
+        }
+        let db = Database::open(&path).unwrap();
+        assert!(backup_path(&path, 5).exists());
+        let get = |id| db.get_project(id).unwrap().unwrap();
+
+        let book = get(1);
+        assert_eq!(book.status, ProjectStatus::Archived);
+        assert_eq!(book.purpose, Purpose::Workshop);
+        assert_eq!(book.labels, vec!["Tutorial"]);
+        assert_eq!(book.technologies, vec!["Rust"]);
+        assert_eq!(book.updated_at.to_rfc3339(), "2025-01-01T00:00:00+00:00");
+
+        let toy = get(2);
+        assert_eq!(toy.status, ProjectStatus::Archived);
+        assert_eq!(toy.labels, vec!["experiment"]);
+
+        let real = get(3);
+        assert_eq!(real.status, ProjectStatus::Active);
+        assert_eq!(real.purpose, Purpose::Undecided);
+        assert!(real.labels.is_empty());
+
+        assert_eq!(get(4).labels, vec!["Tutorial"]);
+        assert_eq!(db.list_tags(TagKind::Label).unwrap(), vec!["experiment", "Tutorial"]);
+    }
     #[test]
     fn shelved_statuses_hidden_by_default() {
         let mut db = Database::open_in_memory().unwrap();
         for (name, status) in [
             ("a", ProjectStatus::Active),
-            ("t", ProjectStatus::Tutorial),
-            ("x", ProjectStatus::Experiment),
+            ("t", ProjectStatus::Archived),
+            ("x", ProjectStatus::Unknown),
             ("b", ProjectStatus::Abandoned),
             ("u", ProjectStatus::Unset),
         ] {
@@ -1287,14 +1467,14 @@ mod tests {
             n.sort();
             n
         };
-        assert_eq!(listed(&ProjectQuery::default()), vec!["a", "u"]);
-        assert_eq!(listed(&ProjectQuery::only(ProjectStatus::Tutorial)), vec!["t"]);
+        assert_eq!(listed(&ProjectQuery::default()), vec!["a", "u", "x"]);
+        assert_eq!(listed(&ProjectQuery::only(ProjectStatus::Archived)), vec!["t"]);
         let mut q = ProjectQuery::default();
-        q.set_shown(ProjectStatus::Experiment, true);
+        q.set_shown(ProjectStatus::Abandoned, true);
         q.set_shown(ProjectStatus::Active, false);
-        assert_eq!(listed(&q), vec!["u", "x"]);
+        assert_eq!(listed(&q), vec!["b", "u", "x"]);
         let counts = db.status_counts().unwrap();
-        assert_eq!(counts[&ProjectStatus::Tutorial], 1);
+        assert_eq!(counts[&ProjectStatus::Archived], 1);
         assert_eq!(counts.get(&ProjectStatus::Paused), None);
     }
 
@@ -1306,8 +1486,8 @@ mod tests {
         let c = db.create_project(&data("c", &[], &[])).unwrap();
         let ab = [a.id, b.id];
 
-        assert_eq!(db.set_status_many(&ab, ProjectStatus::Tutorial).unwrap(), 2);
-        assert_eq!(db.set_status_many(&ab, ProjectStatus::Tutorial).unwrap(), 0);
+        assert_eq!(db.set_status_many(&ab, ProjectStatus::Complete).unwrap(), 2);
+        assert_eq!(db.set_status_many(&ab, ProjectStatus::Complete).unwrap(), 0);
         assert_eq!(db.get_project(c.id).unwrap().unwrap().status, ProjectStatus::Planned);
 
         assert_eq!(db.set_group_many(&ab, Some("Learning/Rust")).unwrap(), 2);

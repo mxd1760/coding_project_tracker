@@ -9,7 +9,8 @@ use project_tracker::db::Database;
 use project_tracker::dupes::{self, DuplicateGroup};
 use project_tracker::import::{self, Candidate, Plan};
 use project_tracker::model::{
-    DUPLICATE_LABEL, MAX_NAME_LEN, Project, ProjectForm, ProjectQuery, ProjectStatus, SortOrder,
+    DUPLICATE_LABEL, MAX_NAME_LEN, Project, ProjectForm, ProjectQuery, ProjectStatus, Purpose,
+    SortOrder,
     TagKind,
     SuggestMode, apply_suggestion, groups_with_ancestors, normalize_group, parse_tags,
     suggestions, validate_repo_url,
@@ -193,8 +194,19 @@ impl ImportView {
     }
 }
 
-/// Walks the user through choosing a status for each project in `ids`.
+/// What a [`StatusQueue`] asks about.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QueueMode {
+    /// A status for each Unset project (after an import, or "Assign statuses").
+    Status,
+    /// Showcase or Workshop for each Undecided project ("Appraise").
+    Purpose,
+}
+
+/// Walks the user through choosing a status, or a purpose, for each project
+/// in `ids`.
 struct StatusQueue {
+    mode: QueueMode,
     ids: Vec<i64>,
     pos: usize,
     /// Extra context per project, e.g. "Last git activity 2026-11-20 (2 weeks ago)".
@@ -228,6 +240,7 @@ enum Action {
     /// `None` takes the projects out of their group.
     BulkGroup(Vec<i64>, Option<String>),
     BulkFavorite(Vec<i64>, bool),
+    BulkPurpose(Vec<i64>, Purpose),
     /// Add (`true`) or remove tags of one kind.
     BulkTag(Vec<i64>, TagKind, Vec<String>, bool),
     FindDuplicates,
@@ -249,6 +262,10 @@ enum Action {
     AssignStatuses,
     SetStatus(i64, ProjectStatus),
     SetFavorite(i64, bool),
+    /// Start the appraisal dialog on the undecided projects in the list.
+    Appraise,
+    /// Answer the appraisal dialog for one project and move on.
+    SetPurpose(i64, Purpose),
     SkipStatus,
     StopStatuses,
     Launch(i64, LaunchKind),
@@ -277,6 +294,8 @@ pub struct TrackerApp {
     groups: Vec<String>,
     /// How many projects have each status, ignoring filters.
     status_counts: HashMap<ProjectStatus, usize>,
+    /// How many projects have each purpose, ignoring filters.
+    purpose_counts: HashMap<Purpose, usize>,
     layout: ListLayout,
     view: View,
     /// Highlighted projects. One selected shows its details; more open the
@@ -314,7 +333,8 @@ impl TrackerApp {
             labels: Vec::new(),
             groups: Vec::new(),
             status_counts: HashMap::new(),
-            layout: ListLayout::Folders,
+            purpose_counts: HashMap::new(),
+            layout: ListLayout::Labels,
             view: View::Empty,
             selection: Selection::default(),
             list_order: Vec::new(),
@@ -370,6 +390,10 @@ impl TrackerApp {
         match self.db.list_groups() {
             Ok(g) => self.groups = groups_with_ancestors(&g),
             Err(e) => self.error(format!("Could not load groups: {e}")),
+        }
+        match self.db.purpose_counts() {
+            Ok(c) => self.purpose_counts = c,
+            Err(e) => self.error(format!("Could not count projects: {e}")),
         }
         match self.db.status_counts() {
             Ok(c) => self.status_counts = c,
@@ -554,6 +578,10 @@ impl TrackerApp {
                     let note = if n > 0 { self.hidden_note(status) } else { "" };
                     self.info(format!("Set {n} project(s) to {}{note}.", status.label()));
                     self.reload();
+                    // Set from the appraisal dialog: show the new status there.
+                    if self.status_queue.is_some() {
+                        self.advance_status_queue();
+                    }
                 }
                 Err(e) => self.error(format!("Could not set status: {e}")),
             },
@@ -582,6 +610,47 @@ impl TrackerApp {
                         self.reload();
                     }
                     Err(e) => self.error(format!("Could not change favorites: {e}")),
+                }
+            }
+            Action::BulkPurpose(ids, purpose) => match self.db.set_purpose_many(&ids, purpose) {
+                Ok(n) => {
+                    let note = if n > 0 && !self.query.shows_purpose(purpose) {
+                        " (hidden by the purpose filter)"
+                    } else {
+                        ""
+                    };
+                    self.info(format!("Set {n} project(s) to {}{note}.", purpose.label()));
+                    self.reload();
+                }
+                Err(e) => self.error(format!("Could not set purpose: {e}")),
+            },
+            Action::Appraise => {
+                // The undecided projects in the list, in list order, so the
+                // filters (a group, a label) choose what to appraise.
+                let mut ids: Vec<i64> = Vec::new();
+                for &id in &self.list_order {
+                    if !ids.contains(&id)
+                        && self
+                            .projects
+                            .iter()
+                            .any(|p| p.id == id && p.purpose == Purpose::Undecided)
+                    {
+                        ids.push(id);
+                    }
+                }
+                self.start_queue(QueueMode::Purpose, ids, HashMap::new());
+            }
+            Action::SetPurpose(id, purpose) => {
+                match self.db.set_purpose_many(&[id], purpose) {
+                    Ok(_) => {
+                        if let Some(q) = &mut self.status_queue {
+                            q.assigned += 1;
+                            q.pos += 1;
+                        }
+                        self.reload();
+                        self.advance_status_queue();
+                    }
+                    Err(e) => self.error(format!("Could not set purpose: {e}")),
                 }
             }
             Action::BulkTag(ids, kind, names, add) => {
@@ -675,6 +744,9 @@ impl TrackerApp {
                     sort: self.query.sort,
                     ..Default::default()
                 };
+                // Labels and favorites can list a project more than once; a
+                // cleared view shows each exactly once.
+                self.layout = ListLayout::Flat;
                 self.reload();
             }
             Action::Refresh => self.reload(),
@@ -706,7 +778,11 @@ impl TrackerApp {
                     ..unset_query()
                 };
                 match self.db.list_projects(&query) {
-                    Ok(ps) => self.start_status_queue(ps.iter().map(|p| p.id).collect(), HashMap::new()),
+                    Ok(ps) => self.start_queue(
+                        QueueMode::Status,
+                        ps.iter().map(|p| p.id).collect(),
+                        HashMap::new(),
+                    ),
                     Err(e) => self.error(format!("Could not load projects: {e}")),
                 }
             }
@@ -884,14 +960,18 @@ impl TrackerApp {
                 failures.join("; ")
             ));
         }
-        self.start_status_queue(created, notes);
+        self.start_queue(QueueMode::Status, created, notes);
     }
 
-    fn start_status_queue(&mut self, ids: Vec<i64>, notes: HashMap<i64, String>) {
+    fn start_queue(&mut self, mode: QueueMode, ids: Vec<i64>, notes: HashMap<i64, String>) {
         if ids.is_empty() {
+            if mode == QueueMode::Purpose {
+                self.info("Every project in the list already has a purpose.");
+            }
             return;
         }
         self.status_queue = Some(StatusQueue {
+            mode,
             ids,
             pos: 0,
             notes,
@@ -901,13 +981,20 @@ impl TrackerApp {
         self.advance_status_queue();
     }
 
-    /// Move to the next project in the queue that still has no status, or finish.
+    /// Move to the next project in the queue that still needs an answer (no
+    /// status, or no purpose), or finish. Also reloads the current project
+    /// after a change that didn't answer it (a status set while appraising).
     fn advance_status_queue(&mut self) {
         let mut failure = None;
         if let Some(q) = &mut self.status_queue {
             while q.pos < q.ids.len() {
                 match self.db.get_project(q.ids[q.pos]) {
-                    Ok(Some(p)) if p.status == ProjectStatus::Unset => {
+                    Ok(Some(p))
+                        if match q.mode {
+                            QueueMode::Status => p.status == ProjectStatus::Unset,
+                            QueueMode::Purpose => p.purpose == Purpose::Undecided,
+                        } =>
+                    {
                         q.current = Some(p);
                         return;
                     }
@@ -928,11 +1015,24 @@ impl TrackerApp {
     fn finish_status_queue(&mut self) {
         if let Some(q) = self.status_queue.take() {
             self.reload();
-            self.info(format!(
-                "Set the status of {} project(s). {} still Unset.",
-                q.assigned,
-                self.unset_count()
-            ));
+            match q.mode {
+                QueueMode::Status => self.info(format!(
+                    "Set the status of {} project(s). {} still Unset.",
+                    q.assigned,
+                    self.unset_count()
+                )),
+                QueueMode::Purpose => {
+                    let left = self
+                        .purpose_counts
+                        .get(&Purpose::Undecided)
+                        .copied()
+                        .unwrap_or(0);
+                    self.info(format!(
+                        "Appraised {} project(s). {left} still Undecided.",
+                        q.assigned
+                    ))
+                }
+            }
         }
     }
 
@@ -1129,6 +1229,26 @@ impl TrackerApp {
             {
                 actions.push(Action::AssignStatuses);
             }
+            let undecided = self
+                .projects
+                .iter()
+                .filter(|p| p.purpose == Purpose::Undecided)
+                .count();
+            if undecided > 0
+                && self.status_queue.is_none()
+                && ui
+                    .add_enabled(!busy, egui::Button::new(format!("Appraise ({undecided})")))
+                    .on_hover_text(
+                        "Go through the Undecided projects in the list one by one and mark \
+                         each Showcase (S) or Workshop (W). Filter the list first (a group, a \
+                         label) to appraise just those. Tip: decide whole folders at once by \
+                         right-clicking them.",
+                    )
+                    .on_disabled_hover_text(BUSY_HINT)
+                    .clicked()
+            {
+                actions.push(Action::Appraise);
+            }
             if ui
                 .add_enabled(!busy, egui::Button::new("Find duplicates"))
                 .on_hover_text(
@@ -1218,10 +1338,37 @@ impl TrackerApp {
             }
             if ui
                 .small_button("Default")
-                .on_hover_text("Hide Archived, Abandoned, Tutorial and Experiment projects")
+                .on_hover_text("Hide Archived and Abandoned projects")
                 .clicked()
             {
                 self.query.hidden_statuses = ProjectStatus::SHELVED.to_vec();
+            }
+            ui.separator();
+            ui.label("Purpose:");
+            for p in Purpose::ALL {
+                let shown = self.query.shows_purpose(p);
+                let count = self.purpose_counts.get(&p).copied().unwrap_or(0);
+                let text = RichText::new(format!("{} {count}", p.label()));
+                let button = if shown {
+                    egui::Button::new(text.color(Color32::WHITE)).fill(purpose_color(p))
+                } else {
+                    egui::Button::new(text.weak().strikethrough())
+                };
+                let resp = ui.add(button).on_hover_text(format!(
+                    "{}\n\nClick to {} {} projects. Right-click to show only them. \
+                     Key {} sets it on the selected projects.",
+                    p.description(),
+                    if shown { "hide" } else { "show" },
+                    p.label(),
+                    p.key_name(),
+                ));
+                if resp.clicked() {
+                    self.query.set_purpose_shown(p, !shown);
+                }
+                if resp.secondary_clicked() {
+                    self.query.hidden_purposes =
+                        Purpose::ALL.into_iter().filter(|o| *o != p).collect();
+                }
             }
         });
 
@@ -1237,7 +1384,8 @@ impl TrackerApp {
                 .on_hover_text(
                     "Click to open a project. Ctrl-click adds or removes one from the \
                      selection, Shift-click selects a range, Ctrl+A selects all.\n\
-                     With projects selected: 1–8 set their status, ↑/↓ move, Esc clears.",
+                     With projects selected: 1–7 set their status, S / W / U their purpose \
+                     (Showcase, Workshop, Undecided), ↑/↓ move, Esc clears.",
                 );
             let picked = self.selection.len();
             if picked > 1 {
@@ -1378,6 +1526,11 @@ impl TrackerApp {
                 && let Some(s) = status_key(i)
             {
                 actions.push(Action::BulkStatus(ids, s));
+            } else if !ids.is_empty()
+                && !i.modifiers.any()
+                && let Some(p) = purpose_key(i)
+            {
+                actions.push(Action::BulkPurpose(ids, p));
             }
         });
     }
@@ -1389,7 +1542,9 @@ impl TrackerApp {
         let Some(p) = &q.current else {
             return;
         };
-        egui::Window::new("Choose a status")
+        let appraise = q.mode == QueueMode::Purpose;
+        let title = if appraise { "Appraise" } else { "Choose a status" };
+        egui::Window::new(title)
             .id(egui::Id::new("status_queue"))
             .collapsible(false)
             .resizable(false)
@@ -1397,7 +1552,12 @@ impl TrackerApp {
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
                 ui.weak(format!("Project {} of {}", q.pos + 1, q.ids.len()));
-                ui.heading(&p.name);
+                ui.horizontal(|ui| {
+                    ui.heading(&p.name);
+                    if appraise {
+                        status_badge(ui, p.status);
+                    }
+                });
                 egui::Grid::new("status_queue_info")
                     .num_columns(2)
                     .spacing([12.0, 4.0])
@@ -1405,6 +1565,11 @@ impl TrackerApp {
                         if let Some(g) = &p.group {
                             ui.strong("Group");
                             ui.label(g);
+                            ui.end_row();
+                        }
+                        if !p.labels.is_empty() {
+                            ui.strong("Labels");
+                            ui.label(p.labels.join(", "));
                             ui.end_row();
                         }
                         if let Some(d) = &p.local_dir {
@@ -1422,6 +1587,11 @@ impl TrackerApp {
                             ui.label(p.technologies.join(", "));
                             ui.end_row();
                         }
+                        if appraise {
+                            ui.strong("Last modified");
+                            ui.label(ago(p.updated_at)).on_hover_text(when(p.updated_at));
+                            ui.end_row();
+                        }
                     });
                 if let Some(note) = q.notes.get(&p.id) {
                     ui.label(note);
@@ -1431,34 +1601,59 @@ impl TrackerApp {
                     ui.weak(&p.description);
                 }
                 ui.add_space(8.0);
-                if let Some(s) = status_buttons(ui, None) {
+                if appraise {
+                    ui.label("Is this worth investing in?");
+                    if let Some(purpose) = purpose_buttons(ui, None) {
+                        actions.push(Action::SetPurpose(p.id, purpose));
+                    }
+                    ui.add_space(4.0);
+                    ui.weak("Optionally fix its status too (this doesn't move on):");
+                    if let Some(s) = status_buttons(ui, Some(p.status)) {
+                        actions.push(Action::BulkStatus(vec![p.id], s));
+                    }
+                } else if let Some(s) = status_buttons(ui, None) {
                     actions.push(Action::SetStatus(p.id, s));
                 }
                 ui.horizontal(|ui| {
-                    if ui
-                        .button("Skip")
-                        .on_hover_text("Leave this project Unset")
-                        .clicked()
-                    {
-                        actions.push(Action::SkipStatus);
-                    }
-                    if ui
-                        .button("Stop asking")
-                        .on_hover_text(
+                    let (skip_hint, stop_hint) = if appraise {
+                        (
+                            "Leave this project Undecided (Space)",
+                            "Leave the rest Undecided. Use \"Appraise\" to continue later.",
+                        )
+                    } else {
+                        (
+                            "Leave this project Unset (S)",
                             "Leave the rest Unset. Use \"Assign statuses\" to continue later.",
                         )
-                        .clicked()
-                    {
+                    };
+                    if ui.button("Skip").on_hover_text(skip_hint).clicked() {
+                        actions.push(Action::SkipStatus);
+                    }
+                    if ui.button("Stop").on_hover_text(stop_hint).clicked() {
                         actions.push(Action::StopStatuses);
                     }
                 });
-                ui.weak("Keys: 1–8 choose a status, S skips.");
+                ui.weak(if appraise {
+                    "Keys: S Showcase, W Workshop, Space skips, 1–7 set the status, Esc stops."
+                } else {
+                    "Keys: 1–7 choose a status, S skips, Esc stops."
+                });
             });
 
         // Keyboard shortcuts, unless the user is typing somewhere.
         if ctx.memory(|m| m.focused().is_none()) {
             ctx.input(|i| {
-                if let Some(s) = status_key(i) {
+                if i.key_pressed(egui::Key::Escape) {
+                    actions.push(Action::StopStatuses);
+                } else if appraise {
+                    if let Some(purpose) = purpose_key(i).filter(|x| *x != Purpose::Undecided) {
+                        actions.push(Action::SetPurpose(p.id, purpose));
+                    } else if i.key_pressed(egui::Key::Space) {
+                        actions.push(Action::SkipStatus);
+                    } else if let Some(s) = status_key(i) {
+                        actions.push(Action::BulkStatus(vec![p.id], s));
+                    }
+                } else if let Some(s) = status_key(i) {
                     actions.push(Action::SetStatus(p.id, s));
                 } else if i.key_pressed(egui::Key::S) {
                     actions.push(Action::SkipStatus);
@@ -1468,10 +1663,10 @@ impl TrackerApp {
     }
 }
 
-/// The status whose number key (1–8, in [`ProjectStatus::ASSIGNABLE`] order)
+/// The status whose number key (1–7, in [`ProjectStatus::ASSIGNABLE`] order)
 /// was pressed this frame.
 fn status_key(i: &egui::InputState) -> Option<ProjectStatus> {
-    const KEYS: [egui::Key; 8] = [
+    const KEYS: [egui::Key; 7] = [
         egui::Key::Num1,
         egui::Key::Num2,
         egui::Key::Num3,
@@ -1479,12 +1674,68 @@ fn status_key(i: &egui::InputState) -> Option<ProjectStatus> {
         egui::Key::Num5,
         egui::Key::Num6,
         egui::Key::Num7,
-        egui::Key::Num8,
     ];
     KEYS.iter()
         .zip(ProjectStatus::ASSIGNABLE)
         .find(|(k, _)| i.key_pressed(**k))
         .map(|(_, s)| s)
+}
+
+/// The purpose whose letter (S, W, U; see [`Purpose::key_name`]) was pressed
+/// this frame.
+fn purpose_key(i: &egui::InputState) -> Option<Purpose> {
+    [
+        (egui::Key::S, Purpose::Showcase),
+        (egui::Key::W, Purpose::Workshop),
+        (egui::Key::U, Purpose::Undecided),
+    ]
+    .into_iter()
+    .find(|(k, _)| i.key_pressed(*k))
+    .map(|(_, p)| p)
+}
+
+/// Showcase / Workshop / Undecided buttons. `current` is shown pressed and
+/// disabled; with `None`, Undecided isn't offered. Returns the one clicked.
+fn purpose_buttons(ui: &mut egui::Ui, current: Option<Purpose>) -> Option<Purpose> {
+    let mut picked = None;
+    ui.horizontal_wrapped(|ui| {
+        for p in Purpose::ALL {
+            if current.is_none() && p == Purpose::Undecided {
+                continue;
+            }
+            let is_current = current == Some(p);
+            let button = egui::Button::new(
+                RichText::new(format!("{} {}", p.key_name(), p.label())).color(Color32::WHITE),
+            )
+            .fill(purpose_color(p))
+            .selected(is_current);
+            if ui
+                .add_enabled(!is_current, button)
+                .on_hover_text(format!("{} (key {})", p.description(), p.key_name()))
+                .clicked()
+            {
+                picked = Some(p);
+            }
+        }
+    });
+    picked
+}
+
+fn purpose_color(purpose: Purpose) -> Color32 {
+    match purpose {
+        Purpose::Showcase => Color32::from_rgb(190, 145, 30),
+        Purpose::Workshop => Color32::from_rgb(85, 110, 125),
+        Purpose::Undecided => Color32::from_rgb(110, 110, 110),
+    }
+}
+
+/// A small marker after a project's name, for Showcase projects only (the
+/// ones worth noticing); nothing for the rest, to keep the list quiet.
+fn purpose_marker(ui: &mut egui::Ui, purpose: Purpose) {
+    if purpose == Purpose::Showcase {
+        ui.colored_label(purpose_color(purpose), "◆")
+            .on_hover_text("Showcase");
+    }
 }
 
 /// A row of colored, numbered status buttons. `current` is shown pressed and
@@ -1566,6 +1817,15 @@ impl<'a> GroupTree<'a> {
     fn count(&self) -> usize {
         self.projects.len() + self.folders.values().map(|(_, t)| t.count()).sum::<usize>()
     }
+
+    /// Every project in this folder and the folders inside it.
+    fn ids(&self) -> Vec<i64> {
+        let mut ids: Vec<i64> = self.projects.iter().map(|p| p.id).collect();
+        for (_, sub) in self.folders.values() {
+            ids.extend(sub.ids());
+        }
+        ids
+    }
 }
 
 fn show_tree(ui: &mut egui::Ui, tree: &GroupTree<'_>, path: &str, cx: &mut ListCtx<'_>) {
@@ -1582,11 +1842,26 @@ fn show_tree(ui: &mut egui::Ui, tree: &GroupTree<'_>, path: &str, cx: &mut ListC
         let actions = &mut *cx.actions;
         header.header_response.context_menu(|ui| {
             rename_item(ui, RenameTarget::Group(full.clone()), actions);
+            purpose_menu(ui, &sub.ids(), actions);
         });
     }
     for p in &tree.projects {
         project_row(ui, p, cx, false);
     }
+}
+
+/// "Set purpose of all N" in a folder or section heading's right-click menu:
+/// appraise a whole collection at once.
+fn purpose_menu(ui: &mut egui::Ui, ids: &[i64], actions: &mut Vec<Action>) {
+    ui.menu_button(format!("Set purpose of all {}", ids.len()), |ui| {
+        for p in Purpose::ALL {
+            let text = RichText::new(p.label()).color(purpose_color(p));
+            if ui.button(text).on_hover_text(p.description()).clicked() {
+                actions.push(Action::BulkPurpose(ids.to_vec(), p));
+                ui.close();
+            }
+        }
+    });
 }
 
 /// Collapsible sections from [`build_sections`]. With `kind`, the headings
@@ -1598,6 +1873,7 @@ fn show_sections(
     cx: &mut ListCtx<'_>,
 ) {
     for (key, list) in sections {
+        let ids: Vec<i64> = list.iter().map(|p| p.id).collect();
         let header = egui::CollapsingHeader::new(format!("{key} ({})", list.len()))
             .id_salt(("section", key.to_lowercase()))
             .default_open(true)
@@ -1606,15 +1882,14 @@ fn show_sections(
                     project_row(ui, p, cx, false);
                 }
             });
-        if let Some(kind) = kind
-            && key != NO_TECH
-            && key != NO_LABEL
-        {
-            let actions = &mut *cx.actions;
-            header.header_response.context_menu(|ui| {
+        let renamable = kind.filter(|_| key != NO_TECH && key != NO_LABEL);
+        let actions = &mut *cx.actions;
+        header.header_response.context_menu(|ui| {
+            if let Some(kind) = renamable {
                 rename_item(ui, RenameTarget::Tag(kind, key.clone()), actions);
-            });
-        }
+            }
+            purpose_menu(ui, &ids, actions);
+        });
     }
 }
 
@@ -1737,6 +2012,21 @@ fn project_row(ui: &mut egui::Ui, p: &Project, cx: &mut ListCtx<'_>, quick_run: 
                     }
                 }
             });
+            ui.menu_button("Set purpose", |ui| {
+                for purpose in Purpose::ALL {
+                    let text = RichText::new(format!("{} {}", purpose.key_name(), purpose.label()))
+                        .color(purpose_color(purpose));
+                    let current = targets.len() == 1 && p.purpose == purpose;
+                    if ui
+                        .add_enabled(!current, egui::Button::new(text))
+                        .on_hover_text(purpose.description())
+                        .clicked()
+                    {
+                        actions.push(Action::BulkPurpose(targets.clone(), purpose));
+                        ui.close();
+                    }
+                }
+            });
             if targets.len() > 1 {
                 if ui.button("★ Add all to favorites").clicked() {
                     actions.push(Action::BulkFavorite(targets.clone(), true));
@@ -1754,6 +2044,7 @@ fn project_row(ui: &mut egui::Ui, p: &Project, cx: &mut ListCtx<'_>, quick_run: 
         if p.favorite {
             ui.colored_label(FAVORITE_COLOR, "★").on_hover_text("Favorite");
         }
+        purpose_marker(ui, p.purpose);
         if quick_run
             && let Some(command) = launch::effective_command(p)
             && launch::project_dir(p).is_ok()
@@ -1821,8 +2112,7 @@ fn status_color(status: ProjectStatus) -> Color32 {
         ProjectStatus::Complete => Color32::from_rgb(130, 90, 190),
         ProjectStatus::Archived => Color32::from_rgb(120, 120, 120),
         ProjectStatus::Abandoned => Color32::from_rgb(160, 70, 60),
-        ProjectStatus::Tutorial => Color32::from_rgb(30, 140, 150),
-        ProjectStatus::Experiment => Color32::from_rgb(175, 80, 145),
+        ProjectStatus::Unknown => Color32::from_rgb(150, 125, 95),
     }
 }
 
@@ -1876,7 +2166,12 @@ fn detail_view(ui: &mut egui::Ui, p: &Project, actions: &mut Vec<Action>) {
     if let Some(s) = status_buttons(ui, Some(p.status)) {
         actions.push(Action::BulkStatus(vec![p.id], s));
     }
-    ui.weak("Keys 1–8 set the status of the selected project; ↑/↓ move through the list.");
+    if let Some(purpose) = purpose_buttons(ui, Some(p.purpose)) {
+        actions.push(Action::BulkPurpose(vec![p.id], purpose));
+    }
+    ui.weak(
+        "Keys: 1–7 set the status, S / W / U the purpose; ↑/↓ move through the list.",
+    );
 
     let dir = launch::project_dir(p);
     let command = launch::effective_command(p);
@@ -1926,6 +2221,10 @@ fn detail_view(ui: &mut egui::Ui, p: &Project, actions: &mut Vec<Action>) {
         .show(ui, |ui| {
             ui.strong("Status");
             ui.label(format!("{} — {}", p.status.label(), p.status.description()));
+            ui.end_row();
+
+            ui.strong("Purpose");
+            ui.label(format!("{} — {}", p.purpose.label(), p.purpose.description()));
             ui.end_row();
 
             ui.strong("Group");
@@ -2448,6 +2747,18 @@ fn bulk_view(
             });
             ui.end_row();
 
+            ui.strong("Purpose");
+            ui.horizontal(|ui| {
+                let mut picked = purpose_buttons(ui, None);
+                if ui.small_button("Back to Undecided").clicked() {
+                    picked = Some(Purpose::Undecided);
+                }
+                if let Some(p) = picked {
+                    actions.push(Action::BulkPurpose(ids.clone(), p));
+                }
+            });
+            ui.end_row();
+
             ui.strong("Favorites");
             ui.horizontal(|ui| {
                 if ui.button("★ Add all").clicked() {
@@ -2512,12 +2823,12 @@ fn bulk_view(
     ui.add_space(4.0);
     egui::ScrollArea::horizontal().show(ui, |ui| {
         egui::Grid::new("bulk_compare")
-            .num_columns(9)
+            .num_columns(10)
             .striped(true)
             .spacing([12.0, 6.0])
             .show(ui, |ui| {
                 for h in [
-                    "", "Name", "Status", "Group", "Labels", "Technologies", "Modified",
+                    "", "Name", "Status", "Purpose", "Group", "Labels", "Technologies", "Modified",
                     "Folder", "Repository",
                 ] {
                     ui.strong(h);
@@ -2540,6 +2851,7 @@ fn bulk_view(
                         }
                     });
                     status_badge(ui, p.status);
+                    ui.colored_label(purpose_color(p.purpose), p.purpose.label());
                     ui.label(p.group.as_deref().unwrap_or("—"));
                     ui.label(join_or_dash(&p.labels));
                     ui.label(join_or_dash(&p.technologies));

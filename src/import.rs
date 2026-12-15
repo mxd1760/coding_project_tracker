@@ -280,6 +280,7 @@ mod tests {
             next_action: None,
             run_command: None,
             favorite: false,
+            purpose: Default::default(),
             created_at: now,
             updated_at: now,
         }

@@ -6,14 +6,16 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
-/// Where a project is in its lifecycle.
+/// Where a project is in its lifecycle. Exactly one per project. What kind of
+/// project it is (a tutorial, an experiment) is a label, and what you want
+/// out of it is its [`Purpose`].
 ///
 /// Stored in the database as the lowercase string from [`ProjectStatus::as_str`],
 /// so new variants can be added later without rewriting existing rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ProjectStatus {
-    /// No status chosen yet (e.g. a freshly imported project).
+    /// Not looked at yet (e.g. a freshly imported project).
     Unset,
     Planned,
     Active,
@@ -22,14 +24,12 @@ pub enum ProjectStatus {
     Archived,
     /// Stopped for good.
     Abandoned,
-    /// Followed a tutorial, course or book.
-    Tutorial,
-    /// A test, sandbox or throwaway prototype.
-    Experiment,
+    /// Looked at, but its state can't be told.
+    Unknown,
 }
 
 impl ProjectStatus {
-    pub const ALL: [ProjectStatus; 9] = [
+    pub const ALL: [ProjectStatus; 8] = [
         ProjectStatus::Unset,
         ProjectStatus::Planned,
         ProjectStatus::Active,
@@ -37,35 +37,28 @@ impl ProjectStatus {
         ProjectStatus::Complete,
         ProjectStatus::Archived,
         ProjectStatus::Abandoned,
-        ProjectStatus::Tutorial,
-        ProjectStatus::Experiment,
+        ProjectStatus::Unknown,
     ];
 
     /// Statuses a user actively picks (everything except `Unset`), in the
-    /// order of the 1–8 keyboard shortcuts. Keep the first five where they
+    /// order of the 1–7 keyboard shortcuts. Keep the first six where they
     /// are: people learn the keys.
-    pub const ASSIGNABLE: [ProjectStatus; 8] = [
+    pub const ASSIGNABLE: [ProjectStatus; 7] = [
         ProjectStatus::Planned,
         ProjectStatus::Active,
         ProjectStatus::Paused,
         ProjectStatus::Complete,
         ProjectStatus::Archived,
         ProjectStatus::Abandoned,
-        ProjectStatus::Tutorial,
-        ProjectStatus::Experiment,
+        ProjectStatus::Unknown,
     ];
 
     /// Statuses hidden from the list by default: projects put away rather
     /// than worked on.
-    pub const SHELVED: [ProjectStatus; 4] = [
-        ProjectStatus::Archived,
-        ProjectStatus::Abandoned,
-        ProjectStatus::Tutorial,
-        ProjectStatus::Experiment,
-    ];
+    pub const SHELVED: [ProjectStatus; 2] = [ProjectStatus::Archived, ProjectStatus::Abandoned];
 
     /// Every status in [`ProjectStatus::sort_rank`] order.
-    pub fn by_rank() -> [ProjectStatus; 9] {
+    pub fn by_rank() -> [ProjectStatus; 8] {
         let mut all = Self::ALL;
         all.sort_by_key(|s| s.sort_rank());
         all
@@ -85,8 +78,7 @@ impl ProjectStatus {
             ProjectStatus::Complete => "complete",
             ProjectStatus::Archived => "archived",
             ProjectStatus::Abandoned => "abandoned",
-            ProjectStatus::Tutorial => "tutorial",
-            ProjectStatus::Experiment => "experiment",
+            ProjectStatus::Unknown => "unknown",
         }
     }
 
@@ -103,22 +95,22 @@ impl ProjectStatus {
             ProjectStatus::Complete => "Complete",
             ProjectStatus::Archived => "Archived",
             ProjectStatus::Abandoned => "Abandoned",
-            ProjectStatus::Tutorial => "Tutorial",
-            ProjectStatus::Experiment => "Experiment",
+            ProjectStatus::Unknown => "Unknown",
         }
     }
 
     pub fn description(self) -> &'static str {
         match self {
-            ProjectStatus::Unset => "No status chosen yet",
+            ProjectStatus::Unset => "Not looked at yet",
             ProjectStatus::Planned => "Intended for future development",
             ProjectStatus::Active => "Currently receiving development",
-            ProjectStatus::Paused => "Intentionally on hold",
+            ProjectStatus::Paused => "Intentionally on hold; you mean to come back",
             ProjectStatus::Complete => "Meets its intended goals",
-            ProjectStatus::Archived => "No longer actively maintained",
+            ProjectStatus::Archived => {
+                "Put away and kept for reference, neither finished nor given up on purpose"
+            }
             ProjectStatus::Abandoned => "Stopped for good; won't be picked up again",
-            ProjectStatus::Tutorial => "Followed a tutorial, course or book; kept for reference",
-            ProjectStatus::Experiment => "A test, sandbox or throwaway prototype",
+            ProjectStatus::Unknown => "Looked at, but can't tell where it stands",
         }
     }
 }
@@ -126,6 +118,67 @@ impl ProjectStatus {
 impl fmt::Display for ProjectStatus {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.label())
+    }
+}
+
+/// What you want out of a project: worth investing in, or not. Independent
+/// of status (a Complete project can be a Showcase piece to polish).
+/// Like favorites, changed only by `Database::set_purpose_many`, so edits and
+/// imports never touch it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Purpose {
+    #[default]
+    Undecided,
+    /// A portfolio piece or something to publish or monetize.
+    Showcase,
+    /// Practice, experiments, small tools, other people's code.
+    Workshop,
+}
+
+impl Purpose {
+    pub const ALL: [Purpose; 3] = [Purpose::Showcase, Purpose::Workshop, Purpose::Undecided];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Purpose::Undecided => "undecided",
+            Purpose::Showcase => "showcase",
+            Purpose::Workshop => "workshop",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|p| p.as_str() == s)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Purpose::Undecided => "Undecided",
+            Purpose::Showcase => "Showcase",
+            Purpose::Workshop => "Workshop",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Purpose::Undecided => "Not decided yet",
+            Purpose::Showcase => {
+                "Worth investing in: a portfolio piece, or something to publish or monetize"
+            }
+            Purpose::Workshop => {
+                "Kept, but not where your effort goes: practice, experiments, small tools, \
+                 other people's code"
+            }
+        }
+    }
+
+    /// Keyboard shortcut in the list and the appraisal dialog.
+    pub fn key_name(self) -> &'static str {
+        match self {
+            Purpose::Undecided => "U",
+            Purpose::Showcase => "S",
+            Purpose::Workshop => "W",
+        }
     }
 }
 
@@ -189,6 +242,9 @@ pub struct Project {
     /// A program the user runs regularly. Independent of `status`, and changed only
     /// by `Database::set_favorite`, so edits and imports never touch it.
     pub favorite: bool,
+    /// Showcase or Workshop; see [`Purpose`]. Like `favorite`, not part of
+    /// [`ProjectData`].
+    pub purpose: Purpose,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -527,11 +583,10 @@ impl ProjectStatus {
             ProjectStatus::Planned => 1,
             ProjectStatus::Paused => 2,
             ProjectStatus::Unset => 3,
-            ProjectStatus::Complete => 4,
-            ProjectStatus::Experiment => 5,
-            ProjectStatus::Tutorial => 6,
-            ProjectStatus::Abandoned => 7,
-            ProjectStatus::Archived => 8,
+            ProjectStatus::Unknown => 4,
+            ProjectStatus::Complete => 5,
+            ProjectStatus::Abandoned => 6,
+            ProjectStatus::Archived => 7,
         }
     }
 }
@@ -554,6 +609,8 @@ pub struct ProjectQuery {
     /// Only projects in this group or a group nested inside it (case-insensitive).
     pub group: Option<String>,
     pub favorites_only: bool,
+    /// Purposes left out of the list.
+    pub hidden_purposes: Vec<Purpose>,
     pub sort: SortOrder,
 }
 
@@ -567,6 +624,7 @@ impl Default for ProjectQuery {
             label: None,
             group: None,
             favorites_only: false,
+            hidden_purposes: Vec::new(),
             sort: SortOrder::default(),
         }
     }
@@ -605,6 +663,19 @@ impl ProjectQuery {
         }
     }
 
+    pub fn shows_purpose(&self, purpose: Purpose) -> bool {
+        !self.hidden_purposes.contains(&purpose)
+    }
+
+    /// Show or hide one purpose.
+    pub fn set_purpose_shown(&mut self, purpose: Purpose, shown: bool) {
+        self.hidden_purposes.retain(|p| *p != purpose);
+        if !shown {
+            self.hidden_purposes.push(purpose);
+            self.hidden_purposes.sort();
+        }
+    }
+
     pub fn tag_filter_mut(&mut self, kind: TagKind) -> &mut Option<String> {
         match kind {
             TagKind::Technology => &mut self.technology,
@@ -633,17 +704,22 @@ mod tests {
         assert_eq!(ProjectStatus::by_rank()[0], ProjectStatus::Active);
         assert!(ProjectStatus::SHELVED.iter().all(|s| s.is_shelved()));
         assert!(!ProjectStatus::Unset.is_shelved());
-        // The first five shortcut keys must not move.
+        // The first six shortcut keys must not move.
         assert_eq!(
-            ProjectStatus::ASSIGNABLE[..5],
+            ProjectStatus::ASSIGNABLE[..6],
             [
                 ProjectStatus::Planned,
                 ProjectStatus::Active,
                 ProjectStatus::Paused,
                 ProjectStatus::Complete,
-                ProjectStatus::Archived
+                ProjectStatus::Archived,
+                ProjectStatus::Abandoned
             ]
         );
+        for purpose in Purpose::ALL {
+            assert_eq!(Purpose::parse(purpose.as_str()), Some(purpose));
+        }
+        assert_eq!(Purpose::default(), Purpose::Undecided);
         for kind in TagKind::ALL {
             assert_eq!(TagKind::parse(kind.as_str()), Some(kind));
         }
@@ -682,7 +758,9 @@ mod tests {
     fn query_status_visibility() {
         let q = ProjectQuery::default();
         assert!(q.shows(ProjectStatus::Active) && q.shows(ProjectStatus::Unset));
-        assert!(!q.shows(ProjectStatus::Tutorial) && !q.shows(ProjectStatus::Archived));
+        assert!(!q.shows(ProjectStatus::Abandoned) && !q.shows(ProjectStatus::Archived));
+        assert!(q.shows(ProjectStatus::Unknown));
+        assert!(Purpose::ALL.iter().all(|p| q.shows_purpose(*p)));
 
         let only = ProjectQuery::only(ProjectStatus::Paused);
         assert_eq!(
@@ -791,6 +869,7 @@ mod tests {
             next_action: Some("Write docs".into()),
             run_command: Some("cargo run --release".into()),
             favorite: false,
+            purpose: Purpose::Undecided,
             created_at: now,
             updated_at: now,
         };
