@@ -14,7 +14,7 @@ path = "src/main.rs"
 [dependencies]
 chrono = { version = "0.4", features = ["serde"] }
 directories = "6"
-eframe = "0.35"
+eframe = {version = "0.35", features = ["persistence"]}
 rfd = "0.18.0"
 rusqlite = { version = "0.40", features = ["bundled", "chrono"] }
 serde = { version = "1", features = ["derive"] }

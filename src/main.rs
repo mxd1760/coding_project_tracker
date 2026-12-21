@@ -7,6 +7,8 @@ use project_tracker::db::Database;
 use project_tracker::icon;
 use std::path::PathBuf;
 
+use crate::app::UiPersistence;
+
 const APP_NAME: &str = "Project Tracker";
 
 /// `PROJECT_TRACKER_DB` overrides the location (useful for trying things out
@@ -27,6 +29,7 @@ fn main() -> eframe::Result {
             .with_title(APP_NAME)
             .with_inner_size([1100.0, 700.0])
             .with_min_inner_size([700.0, 400.0])
+            .with_app_id("ProjectTracker")
             .with_icon(std::sync::Arc::new(egui::IconData {
                 rgba: icon::render(),
                 width: icon::SIZE,
@@ -45,7 +48,13 @@ fn main() -> eframe::Result {
         Ok((db, path)) => eframe::run_native(
             APP_NAME,
             options,
-            Box::new(|_cc| Ok(Box::new(app::TrackerApp::new(db, path)))),
+            Box::new(|cc| {
+                let persist: UiPersistence = cc
+                    .storage
+                    .and_then(|s| eframe::get_value(s, eframe::APP_KEY))
+                    .unwrap_or_default();
+                Ok(Box::new(app::TrackerApp::new(db, path, persist)))
+            }),
         ),
         Err(message) => eframe::run_native(
             APP_NAME,
@@ -68,31 +77,31 @@ impl eframe::App for StartupError {
             ui.label("No data has been changed. Close this window once the problem is resolved.");
         });
     }
-    
+
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         _ = (ctx, frame);
     }
-    
+
     fn save(&mut self, _storage: &mut dyn eframe::Storage) {}
-    
+
     fn on_exit(&mut self) {}
-    
+
     fn auto_save_interval(&self) -> std::time::Duration {
         std::time::Duration::from_secs(30)
     }
-    
+
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         // NOTE: a bright gray makes the shadows of the windows look weird.
         // We use a bit of transparency so that if the user switches on the
         // `transparent()` option they get immediate results.
         egui::Color32::from_rgba_unmultiplied(12, 12, 12, 180).to_normalized_gamma_f32()
-    
+
         // _visuals.window_fill() would also be a natural choice
     }
-    
+
     fn persist_egui_memory(&self) -> bool {
         true
     }
-    
+
     fn raw_input_hook(&mut self, _ctx: &egui::Context, _raw_input: &mut egui::RawInput) {}
 }

@@ -10,13 +10,12 @@ use project_tracker::dupes::{self, DuplicateGroup};
 use project_tracker::import::{self, Candidate, Plan};
 use project_tracker::model::{
     DUPLICATE_LABEL, MAX_NAME_LEN, Project, ProjectForm, ProjectQuery, ProjectStatus, Purpose,
-    SortOrder,
-    TagKind,
-    SuggestMode, apply_suggestion, groups_with_ancestors, normalize_group, parse_tags,
-    suggestions, validate_repo_url,
+    SortOrder, SuggestMode, TagKind, apply_suggestion, groups_with_ancestors, normalize_group,
+    parse_tags, suggestions, validate_repo_url,
 };
 use project_tracker::selection::Selection;
 use project_tracker::{github, launch, scan};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -41,6 +40,13 @@ enum View {
     Bulk,
     /// Groups of projects that look like copies of each other.
     Duplicates(Box<DupesView>),
+}
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UiPersistence {
+    sort: SortOrder,
+    layout: ListLayout,
 }
 
 /// What a rename dialog renames, with its current name.
@@ -69,13 +75,14 @@ struct DupesView {
 }
 
 /// How the project list is laid out.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 enum ListLayout {
     /// A tree by folder group.
     Folders,
     /// One section per label (a project shows under each of its labels).
     Labels,
     /// No grouping; split into sections when sorted by status or technology.
+    #[default]
     Flat,
 }
 
@@ -321,11 +328,13 @@ pub struct TrackerApp {
 }
 
 impl TrackerApp {
-    pub fn new(db: Database, db_path: PathBuf) -> Self {
+    pub fn new(db: Database, db_path: PathBuf, persist: UiPersistence) -> Self {
+        let mut query = ProjectQuery::default();
+        query.sort = persist.sort;
         let mut app = TrackerApp {
             db,
             db_path,
-            query: ProjectQuery::default(),
+            query,
             projects: Vec::new(),
             current: None,
             technologies: Vec::new(),
@@ -334,7 +343,7 @@ impl TrackerApp {
             groups: Vec::new(),
             status_counts: HashMap::new(),
             purpose_counts: HashMap::new(),
-            layout: ListLayout::Labels,
+            layout: persist.layout,
             view: View::Empty,
             selection: Selection::default(),
             list_order: Vec::new(),
@@ -442,7 +451,8 @@ impl TrackerApp {
         // Same order as the list.
         let pos = |id: i64| self.list_order.iter().position(|x| *x == id);
         loaded.sort_by_key(|p| (pos(p.id).unwrap_or(usize::MAX), p.name.to_lowercase()));
-        self.selection.retain(|id| loaded.iter().any(|p| p.id == *id));
+        self.selection
+            .retain(|id| loaded.iter().any(|p| p.id == *id));
         self.selected_projects = loaded;
         if self.selection.len() < 2 {
             self.apply_selection();
@@ -475,7 +485,8 @@ impl TrackerApp {
 
     fn click(&mut self, id: i64, index: usize, ctrl: bool, shift: bool) {
         self.from_dupes = false;
-        self.selection.click(id, index, ctrl, shift, &self.list_order);
+        self.selection
+            .click(id, index, ctrl, shift, &self.list_order);
         self.apply_selection();
     }
 
@@ -640,19 +651,17 @@ impl TrackerApp {
                 }
                 self.start_queue(QueueMode::Purpose, ids, HashMap::new());
             }
-            Action::SetPurpose(id, purpose) => {
-                match self.db.set_purpose_many(&[id], purpose) {
-                    Ok(_) => {
-                        if let Some(q) = &mut self.status_queue {
-                            q.assigned += 1;
-                            q.pos += 1;
-                        }
-                        self.reload();
-                        self.advance_status_queue();
+            Action::SetPurpose(id, purpose) => match self.db.set_purpose_many(&[id], purpose) {
+                Ok(_) => {
+                    if let Some(q) = &mut self.status_queue {
+                        q.assigned += 1;
+                        q.pos += 1;
                     }
-                    Err(e) => self.error(format!("Could not set purpose: {e}")),
+                    self.reload();
+                    self.advance_status_queue();
                 }
-            }
+                Err(e) => self.error(format!("Could not set purpose: {e}")),
+            },
             Action::BulkTag(ids, kind, names, add) => {
                 let mut changed = 0;
                 for name in &names {
@@ -670,7 +679,11 @@ impl TrackerApp {
                         }
                     }
                 }
-                let what = format!("{} \"{}\"", kind.label().to_lowercase(), names.join("\", \""));
+                let what = format!(
+                    "{} \"{}\"",
+                    kind.label().to_lowercase(),
+                    names.join("\", \"")
+                );
                 self.info(if add {
                     format!("Added {what} ({changed} change(s)).")
                 } else {
@@ -723,7 +736,7 @@ impl TrackerApp {
                 Ok(None) => self.error(format!("Project {id} no longer exists.")),
                 Err(e) => self.error(format!("Could not load project: {e}")),
             },
-            Action::Save => self.save(),
+            Action::Save => self.save_form(),
             Action::CancelEdit => match &self.view {
                 View::Edit { id: Some(id), .. } => {
                     let id = *id;
@@ -756,9 +769,8 @@ impl TrackerApp {
                     .pick_folder()
                 {
                     self.selection.clear();
-                    self.view = View::Import(Box::new(ImportView::start(ImportSource::Folder(
-                        root,
-                    ))));
+                    self.view =
+                        View::Import(Box::new(ImportView::start(ImportSource::Folder(root))));
                 }
             }
             Action::ImportGitHub => {
@@ -864,7 +876,7 @@ impl TrackerApp {
         }
     }
 
-    fn save(&mut self) {
+    fn save_form(&mut self) {
         let View::Edit { id, form, errors } = &mut self.view else {
             return;
         };
@@ -1103,7 +1115,11 @@ fn ago(t: DateTime<Utc>) -> String {
 }
 
 fn when(t: DateTime<Utc>) -> String {
-    format!("{} ({})", t.with_timezone(&Local).format("%Y-%m-%d"), ago(t))
+    format!(
+        "{} ({})",
+        t.with_timezone(&Local).format("%Y-%m-%d"),
+        ago(t)
+    )
 }
 
 impl eframe::App for TrackerApp {
@@ -1182,6 +1198,14 @@ impl eframe::App for TrackerApp {
         for action in actions {
             self.handle(action);
         }
+    }
+
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        let persist = UiPersistence { 
+            sort: self.query.sort, 
+            layout: self.layout 
+        };
+        eframe::set_value(storage, eframe::APP_KEY, &persist);
     }
 }
 
@@ -1272,8 +1296,20 @@ impl TrackerApp {
             );
             ui.checkbox(&mut self.query.favorites_only, "★ Favorites only");
 
-            filter_combo(ui, "Group:", "group_filter", &mut self.query.group, &self.groups);
-            filter_combo(ui, "Label:", "label_filter", &mut self.query.label, &self.labels);
+            filter_combo(
+                ui,
+                "Group:",
+                "group_filter",
+                &mut self.query.group,
+                &self.groups,
+            );
+            filter_combo(
+                ui,
+                "Label:",
+                "label_filter",
+                &mut self.query.label,
+                &self.labels,
+            );
             filter_combo(
                 ui,
                 "Technology:",
@@ -1333,7 +1369,11 @@ impl TrackerApp {
                 }
             }
             ui.separator();
-            if ui.small_button("All").on_hover_text("Show every status").clicked() {
+            if ui
+                .small_button("All")
+                .on_hover_text("Show every status")
+                .clicked()
+            {
                 self.query.hidden_statuses.clear();
             }
             if ui
@@ -1543,7 +1583,11 @@ impl TrackerApp {
             return;
         };
         let appraise = q.mode == QueueMode::Purpose;
-        let title = if appraise { "Appraise" } else { "Choose a status" };
+        let title = if appraise {
+            "Appraise"
+        } else {
+            "Choose a status"
+        };
         egui::Window::new(title)
             .id(egui::Id::new("status_queue"))
             .collapsible(false)
@@ -1589,7 +1633,8 @@ impl TrackerApp {
                         }
                         if appraise {
                             ui.strong("Last modified");
-                            ui.label(ago(p.updated_at)).on_hover_text(when(p.updated_at));
+                            ui.label(ago(p.updated_at))
+                                .on_hover_text(when(p.updated_at));
                             ui.end_row();
                         }
                     });
@@ -1946,7 +1991,6 @@ fn build_sections(projects: &[Project], by: SectionBy) -> Vec<(String, Vec<&Proj
     sections
 }
 
-
 /// Favorites pinned above the list, by name so each keeps its place, with a
 /// quick Run button. They also stay in their usual folder or section below.
 fn show_favorites(ui: &mut egui::Ui, projects: &[Project], cx: &mut ListCtx<'_>) {
@@ -2004,8 +2048,8 @@ fn project_row(ui: &mut egui::Ui, p: &Project, cx: &mut ListCtx<'_>, quick_run: 
             ui.separator();
             ui.menu_button("Set status", |ui| {
                 for (i, s) in ProjectStatus::ASSIGNABLE.into_iter().enumerate() {
-                    let text = RichText::new(format!("{} {}", i + 1, s.label()))
-                        .color(status_color(s));
+                    let text =
+                        RichText::new(format!("{} {}", i + 1, s.label())).color(status_color(s));
                     if ui.button(text).on_hover_text(s.description()).clicked() {
                         actions.push(Action::BulkStatus(targets.clone(), s));
                         ui.close();
@@ -2042,7 +2086,8 @@ fn project_row(ui: &mut egui::Ui, p: &Project, cx: &mut ListCtx<'_>, quick_run: 
             }
         });
         if p.favorite {
-            ui.colored_label(FAVORITE_COLOR, "★").on_hover_text("Favorite");
+            ui.colored_label(FAVORITE_COLOR, "★")
+                .on_hover_text("Favorite");
         }
         purpose_marker(ui, p.purpose);
         if quick_run
@@ -2169,9 +2214,7 @@ fn detail_view(ui: &mut egui::Ui, p: &Project, actions: &mut Vec<Action>) {
     if let Some(purpose) = purpose_buttons(ui, Some(p.purpose)) {
         actions.push(Action::BulkPurpose(vec![p.id], purpose));
     }
-    ui.weak(
-        "Keys: 1–7 set the status, S / W / U the purpose; ↑/↓ move through the list.",
-    );
+    ui.weak("Keys: 1–7 set the status, S / W / U the purpose; ↑/↓ move through the list.");
 
     let dir = launch::project_dir(p);
     let command = launch::effective_command(p);
@@ -2200,10 +2243,34 @@ fn detail_view(ui: &mut egui::Ui, p: &Project, actions: &mut Vec<Action>) {
             Some(c) => format!("Run `{c}` in a new console window"),
             None => String::new(),
         };
-        button(ui, ok && command.is_some(), "▶ Run", run_hover, LaunchKind::Run);
-        button(ui, ok, "📂 Open folder", "Show in the file explorer".into(), LaunchKind::Folder);
-        button(ui, ok, "Open in VS Code", "Open the folder with `code`".into(), LaunchKind::Editor);
-        button(ui, ok, "Terminal", "Open a terminal in the folder".into(), LaunchKind::Terminal);
+        button(
+            ui,
+            ok && command.is_some(),
+            "▶ Run",
+            run_hover,
+            LaunchKind::Run,
+        );
+        button(
+            ui,
+            ok,
+            "📂 Open folder",
+            "Show in the file explorer".into(),
+            LaunchKind::Folder,
+        );
+        button(
+            ui,
+            ok,
+            "Open in VS Code",
+            "Open the folder with `code`".into(),
+            LaunchKind::Editor,
+        );
+        button(
+            ui,
+            ok,
+            "Terminal",
+            "Open a terminal in the folder".into(),
+            LaunchKind::Terminal,
+        );
     });
     if this_app {
         ui.weak(
@@ -2224,7 +2291,11 @@ fn detail_view(ui: &mut egui::Ui, p: &Project, actions: &mut Vec<Action>) {
             ui.end_row();
 
             ui.strong("Purpose");
-            ui.label(format!("{} — {}", p.purpose.label(), p.purpose.description()));
+            ui.label(format!(
+                "{} — {}",
+                p.purpose.label(),
+                p.purpose.description()
+            ));
             ui.end_row();
 
             ui.strong("Group");
@@ -2512,7 +2583,15 @@ fn edit_view(
 /// Comma-separated tag field that suggests existing tags as you type (all
 /// unused ones as soon as it has focus).
 fn tag_input(ui: &mut egui::Ui, text: &mut String, hint: &str, known: &[String]) {
-    suggest_field(ui, ("tag_input", hint), text, known, SuggestMode::List, hint, 400.0);
+    suggest_field(
+        ui,
+        ("tag_input", hint),
+        text,
+        known,
+        SuggestMode::List,
+        hint,
+        400.0,
+    );
 }
 
 fn import_view(ui: &mut egui::Ui, iv: &mut ImportView, actions: &mut Vec<Action>) {
@@ -2798,7 +2877,14 @@ fn bulk_view(
             ui.end_row();
 
             ui.strong("Labels");
-            bulk_tag_row(ui, TagKind::Label, &mut form.label, known_labels, &ids, actions);
+            bulk_tag_row(
+                ui,
+                TagKind::Label,
+                &mut form.label,
+                known_labels,
+                &ids,
+                actions,
+            );
             ui.end_row();
 
             ui.strong("Technologies");
@@ -2828,8 +2914,16 @@ fn bulk_view(
             .spacing([12.0, 6.0])
             .show(ui, |ui| {
                 for h in [
-                    "", "Name", "Status", "Purpose", "Group", "Labels", "Technologies", "Modified",
-                    "Folder", "Repository",
+                    "",
+                    "Name",
+                    "Status",
+                    "Purpose",
+                    "Group",
+                    "Labels",
+                    "Technologies",
+                    "Modified",
+                    "Folder",
+                    "Repository",
                 ] {
                     ui.strong(h);
                 }
@@ -2843,7 +2937,11 @@ fn bulk_view(
                         actions.push(Action::RequestMerge(p.id));
                     }
                     ui.horizontal(|ui| {
-                        if ui.link(&p.name).on_hover_text("Open this project").clicked() {
+                        if ui
+                            .link(&p.name)
+                            .on_hover_text("Open this project")
+                            .clicked()
+                        {
                             actions.push(Action::Select(p.id));
                         }
                         if p.favorite {
@@ -2855,7 +2953,8 @@ fn bulk_view(
                     ui.label(p.group.as_deref().unwrap_or("—"));
                     ui.label(join_or_dash(&p.labels));
                     ui.label(join_or_dash(&p.technologies));
-                    ui.label(ago(p.updated_at)).on_hover_text(when(p.updated_at));
+                    ui.label(ago(p.updated_at))
+                        .on_hover_text(when(p.updated_at));
                     match &p.local_dir {
                         Some(d) if Path::new(d).is_dir() => ui.label(d),
                         Some(d) => ui
@@ -2920,12 +3019,7 @@ fn bulk_tag_row(
     });
 }
 
-fn dupes_view(
-    ui: &mut egui::Ui,
-    dv: &DupesView,
-    numbered: &mut bool,
-    actions: &mut Vec<Action>,
-) {
+fn dupes_view(ui: &mut egui::Ui, dv: &DupesView, numbered: &mut bool, actions: &mut Vec<Action>) {
     ui.heading("Possible duplicates");
     ui.weak(
         "Projects with similar names (ignoring case, punctuation and endings like \"old\", \
@@ -2934,7 +3028,10 @@ fn dupes_view(
          their statuses.",
     );
     if ui
-        .checkbox(numbered, "Count numbered versions as copies (game, game2, game-3)")
+        .checkbox(
+            numbered,
+            "Count numbered versions as copies (game, game2, game-3)",
+        )
         .changed()
     {
         actions.push(Action::FindDuplicates);
@@ -3097,9 +3194,9 @@ impl TrackerApp {
         let result = match &target {
             RenameTarget::Group(old) => match normalize_group(&text) {
                 None => Err("Enter a group name.".to_string()),
-                Some(new) if new.chars().count() > MAX_NAME_LEN => Err(format!(
-                    "A group can be at most {MAX_NAME_LEN} characters."
-                )),
+                Some(new) if new.chars().count() > MAX_NAME_LEN => {
+                    Err(format!("A group can be at most {MAX_NAME_LEN} characters."))
+                }
                 Some(new) => self
                     .db
                     .rename_group(old, &new)
@@ -3145,7 +3242,10 @@ impl TrackerApp {
             }
             RenameTarget::Tag(kind, old) => {
                 let filter = self.query.tag_filter_mut(*kind);
-                if filter.as_deref().is_some_and(|f| f.eq_ignore_ascii_case(old)) {
+                if filter
+                    .as_deref()
+                    .is_some_and(|f| f.eq_ignore_ascii_case(old))
+                {
                     *filter = Some(new.clone());
                 }
                 self.info(format!(

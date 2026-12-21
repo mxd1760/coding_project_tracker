@@ -543,7 +543,7 @@ pub fn parse_tags(input: &str) -> Result<Vec<String>, String> {
 }
 
 /// How to order the project list.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum SortOrder {
     /// By [`ProjectStatus::sort_rank`] (Active, Planned, Paused, Unset, ...);
     /// most recently modified first within each status.
