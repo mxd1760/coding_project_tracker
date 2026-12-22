@@ -71,6 +71,7 @@ impl Candidate {
             labels: Vec::new(),
             next_action: None,
             run_command: None,
+            editor: None,
         }
     }
 }
@@ -279,6 +280,7 @@ mod tests {
             labels: vec![],
             next_action: None,
             run_command: None,
+            editor: None,
             favorite: false,
             purpose: Default::default(),
             created_at: now,

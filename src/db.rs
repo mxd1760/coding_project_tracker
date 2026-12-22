@@ -88,6 +88,11 @@ const MIGRATIONS: &[&str] = &[
     UPDATE projects SET status = 'archived', purpose = 'workshop'
         WHERE status IN ('tutorial', 'experiment');
     "#,
+    // v7: the editor "Open in editor" uses: a known editor's key (see
+    // `launch::Editor`) or a custom command line. NULL picks one automatically.
+    r#"
+    ALTER TABLE projects ADD COLUMN editor TEXT;
+    "#,
 ];
 
 pub const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
@@ -174,7 +179,7 @@ impl FromSql for Purpose {
 
 const PROJECT_COLUMNS: &str = "p.id, p.name, p.description, p.repo_url, p.local_dir, p.status, \
                                p.next_action, p.created_at, p.updated_at, p.group_path, \
-                               p.run_command, p.favorite, p.purpose";
+                               p.run_command, p.favorite, p.purpose, p.editor";
 
 pub struct Database {
     conn: Connection,
@@ -249,8 +254,8 @@ impl Database {
         tx.execute(
             "INSERT INTO projects
                 (name, description, repo_url, local_dir, status, next_action, created_at, updated_at,
-                 group_path, run_command)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, ?8, ?9)",
+                 group_path, run_command, editor)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, ?8, ?9, ?10)",
             params![
                 data.name,
                 data.description,
@@ -260,7 +265,8 @@ impl Database {
                 data.next_action,
                 now,
                 data.group,
-                data.run_command
+                data.run_command,
+                data.editor
             ],
         )?;
         let id = tx.last_insert_rowid();
@@ -295,6 +301,21 @@ impl Database {
     /// editing its status.
     pub fn archive_project(&mut self, id: i64) -> DbResult<Project> {
         self.set_status(id, ProjectStatus::Archived)
+    }
+
+    /// Remove projects for good, with their tag links (tags no other project
+    /// uses go too). Folders on disk are not touched. All or nothing; returns
+    /// how many were deleted.
+    pub fn delete_projects(&mut self, ids: &[i64]) -> DbResult<usize> {
+        let tx = self.conn.transaction()?;
+        let mut n = 0;
+        for &id in ids {
+            tx.execute("DELETE FROM project_tags WHERE project_id = ?1", [id])?;
+            n += tx.execute("DELETE FROM projects WHERE id = ?1", [id])?;
+        }
+        delete_unused_tags(&tx)?;
+        tx.commit()?;
+        Ok(n)
     }
 
     /// Change only a project's status.
@@ -754,6 +775,7 @@ fn project_from_row(row: &Row<'_>) -> rusqlite::Result<Project> {
         run_command: row.get(10)?,
         favorite: row.get(11)?,
         purpose: row.get(12)?,
+        editor: row.get(13)?,
         technologies: Vec::new(),
         skills: Vec::new(),
         labels: Vec::new(),
@@ -820,8 +842,8 @@ fn update_in(tx: &Transaction<'_>, id: i64, data: &ProjectData, now: DateTime<Ut
         "UPDATE projects
          SET name = ?1, description = ?2, repo_url = ?3, local_dir = ?4,
              status = ?5, next_action = ?6, updated_at = ?7, group_path = ?8,
-             run_command = ?9
-         WHERE id = ?10",
+             run_command = ?9, editor = ?10
+         WHERE id = ?11",
         params![
             data.name,
             data.description,
@@ -832,6 +854,7 @@ fn update_in(tx: &Transaction<'_>, id: i64, data: &ProjectData, now: DateTime<Ut
             now,
             data.group,
             data.run_command,
+            data.editor,
             id
         ],
     )?;
@@ -888,6 +911,7 @@ mod tests {
             labels: vec!["daily".into(), "tools".into()],
             next_action: Some("Add tests".into()),
             run_command: Some("cargo run".into()),
+            editor: Some("code-insiders".into()),
         };
         let created = db.create_project(&input).unwrap();
         assert_eq!(ProjectData::from(&created), input);
@@ -1548,6 +1572,32 @@ mod tests {
             Err(DbError::NotFound(999))
         ));
         assert_eq!(db.get_project(keep.id).unwrap().unwrap().name, "tracker");
+    }
+
+    #[test]
+    fn delete_removes_projects_their_links_and_unused_tags() {
+        let mut db = Database::open_in_memory().unwrap();
+        let a = db.create_project(&data("A", &["Rust", "Kotlin"], &[])).unwrap();
+        let b = db.create_project(&data("B", &["Rust"], &[])).unwrap();
+        let c = db.create_project(&data("C", &[], &["Testing"])).unwrap();
+        assert_eq!(db.delete_projects(&[a.id, c.id, 999]).unwrap(), 2);
+        assert_eq!(db.get_project(a.id).unwrap(), None);
+        assert_eq!(names(&db.list_projects(&all()).unwrap()), vec!["B"]);
+        // Kotlin and Testing were only on deleted projects.
+        assert_eq!(db.list_tags(TagKind::Technology).unwrap(), vec!["Rust"]);
+        assert!(db.list_tags(TagKind::Skill).unwrap().is_empty());
+        assert_eq!(db.get_project(b.id).unwrap().unwrap().technologies, vec!["Rust"]);
+    }
+
+    #[test]
+    fn editor_is_saved_and_cleared() {
+        let mut db = Database::open_in_memory().unwrap();
+        let mut d = data("App", &[], &[]);
+        d.editor = Some("android-studio".into());
+        let p = db.create_project(&d).unwrap();
+        assert_eq!(p.editor.as_deref(), Some("android-studio"));
+        d.editor = None;
+        assert_eq!(db.update_project(p.id, &d).unwrap().editor, None);
     }
 
     #[test]

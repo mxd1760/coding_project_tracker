@@ -256,8 +256,13 @@ enum Action {
     ConfirmRename,
     CancelRename,
     RequestMerge(i64),
-    ConfirmMerge(i64),
+    /// Merge the selection into this project; `true` then deletes the others.
+    ConfirmMerge(i64, bool),
     CancelMerge,
+    /// Ask before deleting these projects.
+    RequestDelete(Vec<i64>),
+    ConfirmDelete,
+    CancelDelete,
     FilterByTag(TagKind, String),
     FilterByGroup(String),
     ClearFilters,
@@ -322,6 +327,8 @@ pub struct TrackerApp {
     from_dupes: bool,
     /// The project to keep when merging the selection.
     confirm_merge: Option<i64>,
+    /// Projects waiting for the user to confirm their deletion (id, name).
+    confirm_delete: Option<Vec<(i64, String)>>,
     rename: Option<RenameDialog>,
     status_queue: Option<StatusQueue>,
     message: Option<(String, bool)>,
@@ -329,8 +336,10 @@ pub struct TrackerApp {
 
 impl TrackerApp {
     pub fn new(db: Database, db_path: PathBuf, persist: UiPersistence) -> Self {
-        let mut query = ProjectQuery::default();
-        query.sort = persist.sort;
+        let query = ProjectQuery {
+            sort: persist.sort,
+            ..Default::default()
+        };
         let mut app = TrackerApp {
             db,
             db_path,
@@ -353,6 +362,7 @@ impl TrackerApp {
             dupes_numbered: true,
             from_dupes: false,
             confirm_merge: None,
+            confirm_delete: None,
             rename: None,
             status_queue: None,
             message: None,
@@ -513,7 +523,7 @@ impl TrackerApp {
         }
     }
 
-    fn merge(&mut self, keeper_id: i64) {
+    fn merge(&mut self, keeper_id: i64, delete_others: bool) {
         self.confirm_merge = None;
         let Some(keeper) = self.selected_projects.iter().find(|p| p.id == keeper_id) else {
             return;
@@ -531,12 +541,27 @@ impl TrackerApp {
                 if any_favorite {
                     let _ = self.db.set_favorite(keeper_id, true);
                 }
-                self.info(format!(
-                    "Merged {} project(s) into \"{}\". They're now Archived with the label \
-                     \"{DUPLICATE_LABEL}\"; nothing was deleted.",
-                    other_ids.len(),
-                    p.name
-                ));
+                if delete_others {
+                    match self.db.delete_projects(&other_ids) {
+                        Ok(n) => self.info(format!(
+                            "Merged into \"{}\" and deleted the other {n} project(s). \
+                             Their folders on disk were not touched.",
+                            p.name
+                        )),
+                        Err(e) => self.error(format!(
+                            "Merged into \"{}\", but could not delete the others (they're \
+                             Archived and labeled \"{DUPLICATE_LABEL}\"): {e}",
+                            p.name
+                        )),
+                    }
+                } else {
+                    self.info(format!(
+                        "Merged {} project(s) into \"{}\". They're now Archived with the label \
+                         \"{DUPLICATE_LABEL}\"; nothing was deleted.",
+                        other_ids.len(),
+                        p.name
+                    ));
+                }
                 if self.from_dupes {
                     let msg = self.message.take();
                     self.reload();
@@ -548,6 +573,50 @@ impl TrackerApp {
                 }
             }
             Err(e) => self.error(format!("Could not merge: {e}")),
+        }
+    }
+
+    /// Open the delete confirmation for these projects.
+    fn request_delete(&mut self, ids: Vec<i64>) {
+        let mut targets = Vec::new();
+        for id in ids {
+            match self.db.get_project(id) {
+                Ok(Some(p)) => targets.push((p.id, p.name)),
+                Ok(None) => {}
+                Err(e) => return self.error(format!("Could not load project: {e}")),
+            }
+        }
+        if !targets.is_empty() {
+            self.confirm_delete = Some(targets);
+        }
+    }
+
+    fn delete(&mut self) {
+        let Some(targets) = self.confirm_delete.take() else {
+            return;
+        };
+        let ids: Vec<i64> = targets.iter().map(|(id, _)| *id).collect();
+        match self.db.delete_projects(&ids) {
+            Ok(n) => {
+                let what = match targets.as_slice() {
+                    [(_, name)] => format!("\"{name}\""),
+                    _ => format!("{n} projects"),
+                };
+                self.info(format!(
+                    "Deleted {what} from the tracker. Folders on disk were not touched."
+                ));
+                self.selection.retain(|id| !ids.contains(id));
+                let msg = self.message.take();
+                if matches!(self.view, View::Duplicates(_)) || self.from_dupes {
+                    self.reload();
+                    self.find_duplicates();
+                } else {
+                    self.apply_selection();
+                    self.reload();
+                }
+                self.message = msg;
+            }
+            Err(e) => self.error(format!("Could not delete: {e}")),
         }
     }
 
@@ -713,7 +782,10 @@ impl TrackerApp {
             Action::CancelRename => self.rename = None,
             Action::RequestMerge(id) => self.confirm_merge = Some(id),
             Action::CancelMerge => self.confirm_merge = None,
-            Action::ConfirmMerge(id) => self.merge(id),
+            Action::ConfirmMerge(id, delete) => self.merge(id, delete),
+            Action::RequestDelete(ids) => self.request_delete(ids),
+            Action::CancelDelete => self.confirm_delete = None,
+            Action::ConfirmDelete => self.delete(),
             Action::New => {
                 self.selection.clear();
                 self.view = View::Edit {
@@ -847,8 +919,9 @@ impl TrackerApp {
                 Ok(format!("Opened the folder of \"{}\".", p.name))
             }
             LaunchKind::Editor => {
-                launch::open_in_editor(&dir)?;
-                Ok(format!("Opened \"{}\" in VS Code.", p.name))
+                let (editor, _) = launch::effective_editor(&p);
+                launch::open_with(&editor, &dir)?;
+                Ok(format!("Opened \"{}\" in {}.", p.name, editor.name()))
             }
             LaunchKind::Terminal => {
                 launch::open_terminal(&dir)?;
@@ -1191,6 +1264,7 @@ impl eframe::App for TrackerApp {
         });
 
         self.merge_window(&ctx, &mut actions);
+        self.delete_window(&ctx, &mut actions);
         self.rename_window(&ctx, &mut actions);
         self.status_window(&ctx, &mut actions);
         self.keyboard(&ctx, &mut actions);
@@ -1521,21 +1595,73 @@ impl TrackerApp {
                 ui.add_space(4.0);
                 ui.label(format!(
                     "• \"{}\" keeps its name and status, and gets any fields it's missing \
-                     (folder, repository, group, description, next action, run command) \
+                     (folder, repository, group, description, next action, run command, editor) \
                      plus all technologies, skills and labels of the others.",
                     keeper.name
                 ));
                 ui.label(format!(
                     "• The others are set to Archived and labeled \"{DUPLICATE_LABEL}\", so \
-                     you can find them later. Nothing is deleted, on disk or here."
+                     you can find them later. Nothing is deleted, on disk or here, unless you \
+                     choose \"Merge and delete the others\"."
                 ));
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     if ui.button("Merge").clicked() {
-                        actions.push(Action::ConfirmMerge(keeper_id));
+                        actions.push(Action::ConfirmMerge(keeper_id, false));
+                    }
+                    if ui
+                        .button("Merge and delete the others")
+                        .on_hover_text(
+                            "For entries that are really the same project: fold them in, \
+                             then remove them from the tracker for good. Folders on disk \
+                             are not touched.",
+                        )
+                        .clicked()
+                    {
+                        actions.push(Action::ConfirmMerge(keeper_id, true));
                     }
                     if ui.button("Cancel").clicked() {
                         actions.push(Action::CancelMerge);
+                    }
+                });
+            });
+    }
+
+    /// Asks before deleting projects for good.
+    fn delete_window(&self, ctx: &egui::Context, actions: &mut Vec<Action>) {
+        let Some(targets) = &self.confirm_delete else {
+            return;
+        };
+        let title = match targets.len() {
+            1 => "Delete project?".to_string(),
+            n => format!("Delete {n} projects?"),
+        };
+        egui::Window::new(title)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(420.0)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.label("These are removed from the tracker for good, with their tags, notes and status:");
+                egui::ScrollArea::vertical().max_height(200.0).show(ui, |ui| {
+                    for (_, name) in targets {
+                        ui.strong(format!("• {name}"));
+                    }
+                });
+                ui.add_space(4.0);
+                ui.label("This can't be undone. Folders on disk and GitHub repositories are not touched.");
+                ui.weak(
+                    "To keep a record instead, set the status to Archived. For two entries of \
+                     the same project, select both and use Keep → \"Merge and delete the others\".",
+                );
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    let delete = RichText::new("🗑 Delete").color(ui.visuals().error_fg_color);
+                    if ui.button(delete).clicked() {
+                        actions.push(Action::ConfirmDelete);
+                    }
+                    if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        actions.push(Action::CancelDelete);
                     }
                 });
             });
@@ -1546,6 +1672,7 @@ impl TrackerApp {
         if self.is_busy()
             || self.status_queue.is_some()
             || self.confirm_merge.is_some()
+            || self.confirm_delete.is_some()
             || self.rename.is_some()
             || ctx.memory(|m| m.focused().is_some())
         {
@@ -1561,6 +1688,8 @@ impl TrackerApp {
                 actions.push(Action::MoveSelection(1));
             } else if i.key_pressed(egui::Key::ArrowUp) {
                 actions.push(Action::MoveSelection(-1));
+            } else if !ids.is_empty() && i.key_pressed(egui::Key::Delete) {
+                actions.push(Action::RequestDelete(ids.clone()));
             } else if !ids.is_empty()
                 && !i.modifiers.any()
                 && let Some(s) = status_key(i)
@@ -2084,6 +2213,15 @@ fn project_row(ui: &mut egui::Ui, p: &Project, cx: &mut ListCtx<'_>, quick_run: 
                 actions.push(Action::SetFavorite(p.id, !p.favorite));
                 ui.close();
             }
+            ui.separator();
+            let label = match targets.len() {
+                1 => "🗑 Delete…".to_string(),
+                n => format!("🗑 Delete {n} projects…"),
+            };
+            if ui.button(label).clicked() {
+                actions.push(Action::RequestDelete(targets.clone()));
+                ui.close();
+            }
         });
         if p.favorite {
             ui.colored_label(FAVORITE_COLOR, "★")
@@ -2103,6 +2241,11 @@ fn project_row(ui: &mut egui::Ui, p: &Project, cx: &mut ListCtx<'_>, quick_run: 
     });
 }
 
+/// "Open in VS Code", "Open in Android Studio", … for the project's editor.
+fn editor_label(p: &Project) -> String {
+    format!("Open in {}", launch::effective_editor(p).0.name())
+}
+
 /// Right-click menu on a project in the list.
 fn launch_menu(ui: &mut egui::Ui, p: &Project, actions: &mut Vec<Action>) {
     let has_dir = launch::project_dir(p).is_ok();
@@ -2119,7 +2262,7 @@ fn launch_menu(ui: &mut egui::Ui, p: &Project, actions: &mut Vec<Action>) {
     };
     item(ui, has_dir && command.is_some(), run_label, LaunchKind::Run);
     item(ui, has_dir, "Open folder".into(), LaunchKind::Folder);
-    item(ui, has_dir, "Open in VS Code".into(), LaunchKind::Editor);
+    item(ui, has_dir, editor_label(p), LaunchKind::Editor);
     item(ui, has_dir, "Open terminal".into(), LaunchKind::Terminal);
     if !has_dir {
         ui.weak("No local folder on this computer");
@@ -2207,6 +2350,13 @@ fn detail_view(ui: &mut egui::Ui, p: &Project, actions: &mut Vec<Action>) {
         {
             actions.push(Action::SetFavorite(p.id, !p.favorite));
         }
+        if ui
+            .button("🗑 Delete…")
+            .on_hover_text("Remove from the tracker for good (asks first). Del key")
+            .clicked()
+        {
+            actions.push(Action::RequestDelete(vec![p.id]));
+        }
     });
     if let Some(s) = status_buttons(ui, Some(p.status)) {
         actions.push(Action::BulkStatus(vec![p.id], s));
@@ -2257,13 +2407,16 @@ fn detail_view(ui: &mut egui::Ui, p: &Project, actions: &mut Vec<Action>) {
             "Show in the file explorer".into(),
             LaunchKind::Folder,
         );
-        button(
-            ui,
-            ok,
-            "Open in VS Code",
-            "Open the folder with `code`".into(),
-            LaunchKind::Editor,
-        );
+        let (editor, guessed) = launch::effective_editor(p);
+        let editor_hover = match (&editor, guessed) {
+            (launch::EditorChoice::Custom(c), _) => format!("Run `{c}`"),
+            (_, true) => format!(
+                "Open the folder in {}. Picked for this project; choose another with Edit.",
+                editor.name()
+            ),
+            (_, false) => format!("Open the folder in {}", editor.name()),
+        };
+        button(ui, ok, &editor_label(p), editor_hover, LaunchKind::Editor);
         button(
             ui,
             ok,
@@ -2331,6 +2484,18 @@ fn detail_view(ui: &mut egui::Ui, p: &Project, actions: &mut Vec<Action>) {
                     .weak(format!("{c}  (suggested)"))
                     .on_hover_text("Guessed from the technologies. Set your own with Edit."),
                 (None, None) => ui.weak("None"),
+            };
+            ui.end_row();
+
+            ui.strong("Editor");
+            match (&p.editor, launch::effective_editor(p)) {
+                (Some(_), (launch::EditorChoice::Custom(c), _)) => ui.monospace(c),
+                (Some(_), (e, _)) => ui.label(e.name()),
+                (None, (e, _)) => ui
+                    .weak(format!("{}  (automatic)", e.name()))
+                    .on_hover_text(
+                        "Android Studio for Android projects, VS Code otherwise. Choose one with Edit.",
+                    ),
             };
             ui.end_row();
 
@@ -2531,6 +2696,10 @@ fn edit_view(
             });
             ui.end_row();
 
+            ui.strong("Editor");
+            editor_field(ui, &mut form.editor, &techs, form.local_dir.trim());
+            ui.end_row();
+
             ui.strong("Repository URL");
             ui.vertical(|ui| {
                 ui.add(
@@ -2578,6 +2747,66 @@ fn edit_view(
             actions.push(Action::CancelEdit);
         }
     });
+}
+
+/// The edit form's editor choice: automatic, a known editor, or a custom
+/// command line typed into its own field.
+fn editor_field(ui: &mut egui::Ui, editor: &mut String, techs: &[String], dir: &str) {
+    use launch::Editor;
+    // "Custom" with nothing typed yet looks like "automatic" in the text, so
+    // remember the choice (per form: the form is boxed, so its address holds).
+    let custom_id = ui.id().with(("editor_custom", editor as *const String as usize));
+    let typed_custom = !editor.trim().is_empty() && Editor::parse(editor).is_none();
+    let mut custom = typed_custom || ui.data(|d| d.get_temp::<bool>(custom_id)).unwrap_or(false);
+    let auto = launch::suggested_editor(techs, (!dir.is_empty()).then(|| Path::new(dir)));
+    let auto_text = format!("Automatic ({})", auto.label());
+    let selected = match Editor::parse(editor) {
+        _ if custom => "Custom command…".to_string(),
+        Some(e) => e.label().to_string(),
+        None => auto_text.clone(),
+    };
+    ui.vertical(|ui| {
+        egui::ComboBox::from_id_salt("edit_editor")
+            .selected_text(selected)
+            .show_ui(ui, |ui| {
+                if ui
+                    .selectable_label(!custom && editor.trim().is_empty(), auto_text)
+                    .on_hover_text("Android Studio for Android projects, VS Code otherwise")
+                    .clicked()
+                {
+                    editor.clear();
+                    custom = false;
+                }
+                for e in Editor::ALL {
+                    if ui
+                        .selectable_label(!custom && Editor::parse(editor) == Some(e), e.label())
+                        .clicked()
+                    {
+                        *editor = e.key().to_string();
+                        custom = false;
+                    }
+                }
+                if ui
+                    .selectable_label(custom, "Custom command…")
+                    .on_hover_text("Any other editor or IDE")
+                    .clicked()
+                    && !custom
+                {
+                    editor.clear();
+                    custom = true;
+                }
+            });
+        if custom {
+            ui.add(
+                egui::TextEdit::singleline(editor)
+                    .hint_text(r#"e.g. "C:\Program Files\…\idea64.exe""#)
+                    .font(egui::TextStyle::Monospace)
+                    .desired_width(400.0),
+            );
+            ui.weak("The folder is added at the end, in quotes, or wherever you write {dir}.");
+        }
+    });
+    ui.data_mut(|d| d.insert_temp(custom_id, custom));
 }
 
 /// Comma-separated tag field that suggests existing tags as you type (all
@@ -2809,6 +3038,13 @@ fn bulk_view(
         }
         if ui.button("Clear selection").on_hover_text("Esc").clicked() {
             actions.push(Action::ClearSelection);
+        }
+        if ui
+            .button(format!("🗑 Delete {}…", projects.len()))
+            .on_hover_text("Remove these from the tracker for good (asks first). Del key")
+            .clicked()
+        {
+            actions.push(Action::RequestDelete(ids.clone()));
         }
     });
     ui.weak("Changes here apply to every selected project.");

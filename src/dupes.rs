@@ -172,6 +172,7 @@ pub fn merge_into(keeper: &Project, others: &[&Project]) -> ProjectData {
             (&mut data.group, &o.group),
             (&mut data.next_action, &o.next_action),
             (&mut data.run_command, &o.run_command),
+            (&mut data.editor, &o.editor),
         ] {
             if slot.is_none() {
                 slot.clone_from(value);
@@ -225,6 +226,7 @@ mod tests {
             labels: vec![],
             next_action: None,
             run_command: None,
+            editor: None,
             favorite: false,
             purpose: Default::default(),
             created_at: Utc::now(),

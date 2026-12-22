@@ -130,8 +130,205 @@ pub fn open_folder(dir: &Path) -> Result<(), String> {
         .map_err(|e| spawn_error("open the folder", e))
 }
 
+/// Editors "Open in editor" knows how to find and start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Editor {
+    VsCode,
+    AndroidStudio,
+}
+
+impl Editor {
+    pub const ALL: [Editor; 2] = [Editor::VsCode, Editor::AndroidStudio];
+
+    /// How it is stored in [`Project::editor`].
+    pub fn key(self) -> &'static str {
+        match self {
+            Editor::VsCode => "vscode",
+            Editor::AndroidStudio => "android-studio",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Editor::VsCode => "VS Code",
+            Editor::AndroidStudio => "Android Studio",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Editor> {
+        Editor::ALL
+            .into_iter()
+            .find(|e| e.key().eq_ignore_ascii_case(s.trim()))
+    }
+}
+
+/// What a project opens with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EditorChoice {
+    Known(Editor),
+    /// A command line; the folder goes where it says `{dir}`, else at the end.
+    Custom(String),
+}
+
+impl EditorChoice {
+    /// Read a stored [`Project::editor`] value.
+    pub fn from_stored(s: &str) -> EditorChoice {
+        match Editor::parse(s) {
+            Some(e) => EditorChoice::Known(e),
+            None => EditorChoice::Custom(s.trim().to_string()),
+        }
+    }
+
+    /// A short name for buttons: "VS Code", or the program of a custom
+    /// command ("idea64" for `"C:\…\idea64.exe" --flag`).
+    pub fn name(&self) -> String {
+        match self {
+            EditorChoice::Known(e) => e.label().to_string(),
+            EditorChoice::Custom(cmd) => {
+                let program = match cmd.strip_prefix('"') {
+                    Some(rest) => rest.split('"').next().unwrap_or(rest),
+                    None => cmd.split_whitespace().next().unwrap_or(cmd),
+                };
+                let stem = Path::new(program)
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                if stem.is_empty() { "editor".into() } else { stem }
+            }
+        }
+    }
+}
+
+/// Whether `dir` looks like an Android Studio (Gradle + manifest) project.
+pub fn is_android_project(dir: &Path) -> bool {
+    ["app/src/main/AndroidManifest.xml", "src/main/AndroidManifest.xml"]
+        .iter()
+        .any(|m| dir.join(m).is_file())
+}
+
+/// The editor to use when a project has none of its own: Android Studio for
+/// Android projects (by technology, or by an `AndroidManifest.xml` in the
+/// folder), VS Code for everything else.
+pub fn suggested_editor(technologies: &[String], dir: Option<&Path>) -> Editor {
+    let has = |t: &str| technologies.iter().any(|x| x.eq_ignore_ascii_case(t));
+    if has("Android") || has("Kotlin") || dir.is_some_and(is_android_project) {
+        Editor::AndroidStudio
+    } else {
+        Editor::VsCode
+    }
+}
+
+/// What "Open in editor" uses, and whether it was guessed (no editor set).
+pub fn effective_editor(p: &Project) -> (EditorChoice, bool) {
+    match &p.editor {
+        Some(e) => (EditorChoice::from_stored(e), false),
+        None => {
+            let dir = p.local_dir.as_deref().map(Path::new);
+            (EditorChoice::Known(suggested_editor(&p.technologies, dir)), true)
+        }
+    }
+}
+
+/// Open the folder with `editor`.
+pub fn open_with(editor: &EditorChoice, dir: &Path) -> Result<(), String> {
+    match editor {
+        EditorChoice::Known(Editor::VsCode) => open_in_vscode(dir),
+        EditorChoice::Known(Editor::AndroidStudio) => open_in_android_studio(dir),
+        EditorChoice::Custom(cmd) => open_custom(cmd, dir),
+    }
+}
+
+/// Where Android Studio is installed: the standard and per-user installs,
+/// the JetBrains Toolbox launcher script, or `studio64` / `studio` on PATH.
+fn find_android_studio() -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    #[cfg(windows)]
+    {
+        let env = |v: &str| std::env::var_os(v).map(PathBuf::from);
+        if let Some(local) = env("LOCALAPPDATA") {
+            candidates.push(local.join(r"Programs\Android Studio\bin\studio64.exe"));
+            candidates.push(local.join(r"JetBrains\Toolbox\scripts\studio.cmd"));
+        }
+        for pf in ["ProgramFiles", "ProgramFiles(x86)"] {
+            if let Some(dir) = env(pf) {
+                candidates.push(dir.join(r"Android\Android Studio\bin\studio64.exe"));
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    candidates.push(PathBuf::from("/Applications/Android Studio.app"));
+    if let Some(found) = candidates.into_iter().find(|c| c.exists()) {
+        return Some(found);
+    }
+    let finder = if cfg!(windows) { "where.exe" } else { "which" };
+    ["studio64", "studio"].iter().find_map(|name| {
+        let out = quiet_command(finder).arg(name).output().ok()?;
+        let first = String::from_utf8_lossy(&out.stdout).lines().next()?.trim().to_string();
+        (out.status.success() && !first.is_empty()).then(|| PathBuf::from(first))
+    })
+}
+
+fn open_in_android_studio(dir: &Path) -> Result<(), String> {
+    let studio = find_android_studio().ok_or(
+        "Android Studio was not found. Set this project's editor to a custom command \
+         with the path to studio64.exe (Edit → Editor).",
+    )?;
+    let is_script = studio
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"));
+    if is_script {
+        // A .cmd launcher (JetBrains Toolbox) has to go through cmd.exe.
+        let line = format!("\"{}\" \"{{dir}}\"", studio.display());
+        return open_custom(&line, dir);
+    }
+    let mut cmd = if cfg!(target_os = "macos") {
+        let mut c = Command::new("open");
+        c.arg("-a").arg(&studio);
+        c
+    } else {
+        Command::new(&studio)
+    };
+    cmd.arg(dir)
+        .spawn()
+        .map(drop)
+        .map_err(|e| spawn_error("start Android Studio", e))
+}
+
+/// The command line for a custom editor: `{dir}` replaced by the folder, or
+/// the folder appended in quotes.
+pub fn custom_command_line(command: &str, dir: &Path) -> String {
+    let dir = dir.display().to_string();
+    if command.contains("{dir}") {
+        command.replace("{dir}", &dir)
+    } else {
+        format!("{command} \"{dir}\"")
+    }
+}
+
+fn open_custom(command: &str, dir: &Path) -> Result<(), String> {
+    let line = custom_command_line(command, dir);
+    #[cfg(windows)]
+    let mut cmd = {
+        use std::os::windows::process::CommandExt;
+        // /S: cmd strips exactly the outer quotes, so the line can hold its own.
+        let mut c = quiet_command("cmd.exe");
+        c.raw_arg(format!("/S /C \"{line}\""));
+        c
+    };
+    #[cfg(not(windows))]
+    let mut cmd = {
+        let mut c = Command::new("sh");
+        c.arg("-c").arg(&line);
+        c
+    };
+    cmd.current_dir(dir)
+        .spawn()
+        .map(drop)
+        .map_err(|e| spawn_error("start the editor", e))
+}
+
 /// Open the folder in VS Code (`code` must be on PATH).
-pub fn open_in_editor(dir: &Path) -> Result<(), String> {
+fn open_in_vscode(dir: &Path) -> Result<(), String> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -237,6 +434,7 @@ mod tests {
             labels: vec![],
             next_action: None,
             run_command: run.map(Into::into),
+            editor: None,
             favorite: false,
             purpose: Default::default(),
             created_at: Utc::now(),
@@ -256,6 +454,48 @@ mod tests {
         );
         assert_eq!(effective_command(&project(None, &["Python"], None)), None);
         assert!(suggested_command(&["Godot".into()]).unwrap().contains("project.godot"));
+    }
+
+    #[test]
+    fn editor_keys_round_trip_and_custom_names() {
+        for e in Editor::ALL {
+            assert_eq!(Editor::parse(e.key()), Some(e));
+            assert_eq!(EditorChoice::from_stored(e.key()), EditorChoice::Known(e));
+        }
+        assert_eq!(Editor::parse(" Android-Studio "), Some(Editor::AndroidStudio));
+        let custom = EditorChoice::from_stored(r#""C:\Program Files\JetBrains\bin\idea64.exe" --x"#);
+        assert_eq!(custom.name(), "idea64");
+        assert_eq!(EditorChoice::from_stored("zed --new").name(), "zed");
+        assert_eq!(EditorChoice::Known(Editor::VsCode).name(), "VS Code");
+    }
+
+    #[test]
+    fn suggests_android_studio_for_android_projects() {
+        assert_eq!(suggested_editor(&["Rust".into()], None), Editor::VsCode);
+        assert_eq!(suggested_editor(&["kotlin".into()], None), Editor::AndroidStudio);
+
+        let dir = std::env::temp_dir().join(format!("pt-android-{}", std::process::id()));
+        let main = dir.join("app/src/main");
+        std::fs::create_dir_all(&main).unwrap();
+        assert_eq!(suggested_editor(&[], Some(&dir)), Editor::VsCode);
+        std::fs::write(main.join("AndroidManifest.xml"), "<manifest/>").unwrap();
+        assert_eq!(suggested_editor(&["Java".into()], Some(&dir)), Editor::AndroidStudio);
+
+        let mut p = project(Some(dir.to_str().unwrap()), &[], None);
+        assert_eq!(effective_editor(&p), (EditorChoice::Known(Editor::AndroidStudio), true));
+        p.editor = Some("vscode".into());
+        assert_eq!(effective_editor(&p), (EditorChoice::Known(Editor::VsCode), false));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn custom_command_puts_the_folder_in() {
+        let dir = Path::new(r"C:\code\my app");
+        assert_eq!(custom_command_line("subl -n", dir), r#"subl -n "C:\code\my app""#);
+        assert_eq!(
+            custom_command_line(r#"ed --path "{dir}" -w"#, dir),
+            r#"ed --path "C:\code\my app" -w"#
+        );
     }
 
     #[test]

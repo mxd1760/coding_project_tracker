@@ -224,6 +224,12 @@ pub fn detect_technologies(repo: &Path) -> Vec<String> {
     );
     add(has("gemfile"), "Ruby");
     add(has("pubspec.yaml"), "Dart");
+    add(
+        ["app/src/main/AndroidManifest.xml", "src/main/AndroidManifest.xml"]
+            .iter()
+            .any(|m| repo.join(m).is_file()),
+        "Android",
+    );
     add(has("index.html"), "HTML");
     tech
 }
@@ -291,6 +297,17 @@ mod tests {
             cfg.push_str(&format!("[remote \"origin\"]\n\turl = {r}\n"));
         }
         fs::write(path.join(".git").join("config"), cfg).unwrap();
+    }
+
+    #[test]
+    fn detects_android_projects() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        fs::write(dir.join("build.gradle"), "").unwrap();
+        assert_eq!(detect_technologies(dir), vec!["Java"]);
+        fs::create_dir_all(dir.join("app/src/main")).unwrap();
+        fs::write(dir.join("app/src/main/AndroidManifest.xml"), "").unwrap();
+        assert_eq!(detect_technologies(dir), vec!["Java", "Android"]);
     }
 
     #[test]

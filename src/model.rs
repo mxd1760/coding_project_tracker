@@ -239,6 +239,10 @@ pub struct Project {
     pub next_action: Option<String>,
     /// Shell command that runs the project, executed in `local_dir`.
     pub run_command: Option<String>,
+    /// What "Open in editor" uses: a known editor's key (`launch::Editor`) or a
+    /// custom command line. `None` picks one from the project (see
+    /// `launch::effective_editor`).
+    pub editor: Option<String>,
     /// A program the user runs regularly. Independent of `status`, and changed only
     /// by `Database::set_favorite`, so edits and imports never touch it.
     pub favorite: bool,
@@ -265,6 +269,8 @@ pub struct ProjectData {
     pub labels: Vec<String>,
     pub next_action: Option<String>,
     pub run_command: Option<String>,
+    /// See [`Project::editor`].
+    pub editor: Option<String>,
 }
 
 impl ProjectData {
@@ -282,6 +288,7 @@ impl ProjectData {
             labels: Vec::new(),
             next_action: None,
             run_command: None,
+            editor: None,
         }
     }
 }
@@ -300,6 +307,7 @@ impl From<&Project> for ProjectData {
             labels: p.labels.clone(),
             next_action: p.next_action.clone(),
             run_command: p.run_command.clone(),
+            editor: p.editor.clone(),
         }
     }
 }
@@ -325,6 +333,8 @@ pub struct ProjectForm {
     pub labels: String,
     pub next_action: String,
     pub run_command: String,
+    /// Empty (automatic), a known editor's key, or a custom command line.
+    pub editor: String,
 }
 
 impl ProjectForm {
@@ -341,6 +351,7 @@ impl ProjectForm {
             labels: p.labels.join(", "),
             next_action: p.next_action.clone().unwrap_or_default(),
             run_command: p.run_command.clone().unwrap_or_default(),
+            editor: p.editor.clone().unwrap_or_default(),
         }
     }
 
@@ -406,6 +417,7 @@ impl ProjectForm {
             labels,
             next_action: non_empty(&self.next_action),
             run_command: non_empty(&self.run_command),
+            editor: non_empty(&self.editor),
         })
     }
 }
@@ -837,6 +849,7 @@ mod tests {
             labels: "tools, daily".into(),
             next_action: "".into(),
             run_command: "  cargo run  ".into(),
+            editor: "  idea64  ".into(),
         };
         let data = form.validate().unwrap();
         assert_eq!(data.name, "Tracker");
@@ -846,6 +859,7 @@ mod tests {
         assert_eq!(data.group.as_deref(), Some("Rust/Tinkering Projects"));
         assert_eq!(data.next_action, None);
         assert_eq!(data.run_command.as_deref(), Some("cargo run"));
+        assert_eq!(data.editor.as_deref(), Some("idea64"));
         assert_eq!(data.status, ProjectStatus::Active);
         assert_eq!(data.technologies, vec!["Rust", "SQLite"]);
         assert_eq!(data.skills, vec!["GUI design"]);
@@ -868,6 +882,7 @@ mod tests {
             labels: vec!["Jam".into()],
             next_action: Some("Write docs".into()),
             run_command: Some("cargo run --release".into()),
+            editor: Some("android-studio".into()),
             favorite: false,
             purpose: Purpose::Undecided,
             created_at: now,
