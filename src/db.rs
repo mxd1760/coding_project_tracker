@@ -4,7 +4,8 @@ use crate::model::{
     DUPLICATE_LABEL, Ownership, Project, ProjectData, ProjectQuery, ProjectStatus, Purpose, SortOrder,
     TagKind,
 };
-use std::collections::HashMap;
+use crate::watch::WatchedFolder;
+use std::collections::{HashMap, HashSet};
 use chrono::{DateTime, Utc};
 use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSqlOutput, Value, ValueRef};
 use rusqlite::{Connection, OptionalExtension, Row, ToSql, Transaction, params, params_from_iter};
@@ -96,6 +97,20 @@ const MIGRATIONS: &[&str] = &[
     // v8: your own project, or someone else's you contribute to.
     r#"
     ALTER TABLE projects ADD COLUMN ownership TEXT NOT NULL DEFAULT 'mine';
+    "#,
+    // v9: folders checked for new projects (the inbox), and inbox entries the
+    // user dismissed (keyed by `import::dir_key`) so they don't come back.
+    r#"
+    CREATE TABLE watched_folders (
+        path            TEXT PRIMARY KEY,
+        scan_at_startup INTEGER NOT NULL DEFAULT 0,
+        group_prefix    TEXT,
+        last_scanned    TEXT
+    );
+    CREATE TABLE dismissed_paths (
+        path_key     TEXT PRIMARY KEY,
+        dismissed_at TEXT NOT NULL
+    );
     "#,
 ];
 
@@ -787,6 +802,85 @@ impl Database {
             }
         }
         Ok(())
+    }
+
+    // ----- Watched folders and the inbox -----
+
+    /// Every watched folder, in path order.
+    pub fn list_watched(&self) -> DbResult<Vec<WatchedFolder>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT path, scan_at_startup, group_prefix, last_scanned FROM watched_folders \
+             ORDER BY path COLLATE NOCASE",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(WatchedFolder {
+                path: r.get(0)?,
+                scan_at_startup: r.get(1)?,
+                group_prefix: r.get(2)?,
+                last_scanned: r.get(3)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Start watching `path`, or update its settings if it is already watched.
+    pub fn add_watched(
+        &mut self,
+        path: &str,
+        scan_at_startup: bool,
+        group_prefix: Option<&str>,
+    ) -> DbResult<()> {
+        self.conn.execute(
+            "INSERT INTO watched_folders (path, scan_at_startup, group_prefix) VALUES (?1, ?2, ?3) \
+             ON CONFLICT(path) DO UPDATE SET scan_at_startup = ?2, group_prefix = ?3",
+            params![path, scan_at_startup, group_prefix],
+        )?;
+        Ok(())
+    }
+
+    pub fn remove_watched(&mut self, path: &str) -> DbResult<()> {
+        self.conn
+            .execute("DELETE FROM watched_folders WHERE path = ?1", [path])?;
+        Ok(())
+    }
+
+    /// Record that these folders were just checked.
+    pub fn mark_scanned(&mut self, paths: &[String]) -> DbResult<()> {
+        let tx = self.conn.transaction()?;
+        let now = Utc::now();
+        for p in paths {
+            tx.execute(
+                "UPDATE watched_folders SET last_scanned = ?1 WHERE path = ?2",
+                params![now, p],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Keep these inbox entries (keys from `import::dir_key`) out of the inbox.
+    pub fn dismiss_paths(&mut self, keys: &[String]) -> DbResult<()> {
+        let tx = self.conn.transaction()?;
+        let now = Utc::now();
+        for k in keys {
+            tx.execute(
+                "INSERT OR IGNORE INTO dismissed_paths (path_key, dismissed_at) VALUES (?1, ?2)",
+                params![k, now],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn dismissed_keys(&self) -> DbResult<HashSet<String>> {
+        let mut stmt = self.conn.prepare("SELECT path_key FROM dismissed_paths")?;
+        let rows = stmt.query_map([], |r| r.get(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Forget every dismissal. Returns how many there were.
+    pub fn clear_dismissed(&mut self) -> DbResult<usize> {
+        Ok(self.conn.execute("DELETE FROM dismissed_paths", [])?)
     }
 }
 
@@ -1672,6 +1766,31 @@ mod tests {
         assert_eq!(p.editor.as_deref(), Some("android-studio"));
         d.editor = None;
         assert_eq!(db.update_project(p.id, &d).unwrap().editor, None);
+    }
+
+    #[test]
+    fn watched_folders_and_dismissals() {
+        let mut db = Database::open_in_memory().unwrap();
+        db.add_watched("C:/code/rust", false, None).unwrap();
+        db.add_watched("C:/code", true, None).unwrap();
+        // Adding again updates the settings instead of duplicating.
+        db.add_watched("C:/code/rust", true, Some("Rust")).unwrap();
+        let list = db.list_watched().unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].path, "C:/code");
+        assert_eq!(list[1].group_prefix.as_deref(), Some("Rust"));
+        assert!(list[1].scan_at_startup && list[1].last_scanned.is_none());
+
+        db.mark_scanned(&["C:/code/rust".into()]).unwrap();
+        assert!(db.list_watched().unwrap()[1].last_scanned.is_some());
+        db.remove_watched("C:/code").unwrap();
+        assert_eq!(db.list_watched().unwrap().len(), 1);
+
+        db.dismiss_paths(&["c:/code/a".into(), "c:/code/b".into()]).unwrap();
+        db.dismiss_paths(&["c:/code/a".into()]).unwrap();
+        assert_eq!(db.dismissed_keys().unwrap().len(), 2);
+        assert_eq!(db.clear_dismissed().unwrap(), 2);
+        assert!(db.dismissed_keys().unwrap().is_empty());
     }
 
     #[test]

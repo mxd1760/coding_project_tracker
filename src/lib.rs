@@ -12,3 +12,4 @@ pub mod launch;
 pub mod model;
 pub mod scan;
 pub mod selection;
+pub mod watch;

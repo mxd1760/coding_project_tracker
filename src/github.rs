@@ -68,6 +68,27 @@ pub fn current_login() -> Result<String, String> {
     }
 }
 
+/// Ask GitHub which local clones are forks or someone else's, and flag them.
+/// Does nothing (and runs no `gh`) if none of them has a GitHub remote.
+/// Returns a note for the user if gh couldn't be reached.
+pub fn flag_ownership(found: &mut [Candidate]) -> Option<String> {
+    if !found.iter().any(|c| c.github_owner().is_some()) {
+        return None;
+    }
+    match (current_login(), fetch_repos()) {
+        (Ok(login), Ok(repos)) => {
+            crate::import::mark_foreign(found, &login);
+            crate::import::apply_github_info(found, &repos);
+            None
+        }
+        _ => Some(
+            "Couldn't reach the GitHub CLI (gh), so forks and clones of other people's \
+             repositories aren't flagged."
+                .to_string(),
+        ),
+    }
+}
+
 /// Parse `gh repo list --json ...` output.
 pub fn parse_repo_list(json: &str) -> Result<Vec<Candidate>, String> {
     let repos: Vec<GhRepo> =

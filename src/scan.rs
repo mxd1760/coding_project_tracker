@@ -85,16 +85,39 @@ fn walk(dir: &Path, depth: usize, out: &mut Vec<PathBuf>, progress: &Progress) {
         if !ft.is_dir() {
             continue;
         }
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if name.starts_with('.')
-            || name.starts_with('$')
-            || SKIP_DIRS.iter().any(|s| name.eq_ignore_ascii_case(s))
-        {
+        if skip_dir(&entry.file_name().to_string_lossy()) {
             continue;
         }
         walk(&entry.path(), depth + 1, out, progress);
     }
+}
+
+/// Folders a scan never looks into: hidden (`.`), system (`$`), and build or
+/// dependency output.
+fn skip_dir(name: &str) -> bool {
+    name.starts_with('.')
+        || name.starts_with('$')
+        || SKIP_DIRS.iter().any(|s| name.eq_ignore_ascii_case(s))
+}
+
+/// Direct subfolders of `folder` that aren't git repositories but look like
+/// projects (a `Cargo.toml`, `pyproject.toml`, `project.godot`, ... — anything
+/// [`detect_technologies`] recognizes). New projects often have no `.git` yet,
+/// e.g. Android Studio doesn't create one by default. Only one level deep, so
+/// the subfolders of a project without git don't each show up.
+pub fn find_marker_projects(folder: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(folder) else {
+        return Vec::new();
+    };
+    let mut out: Vec<PathBuf> = entries
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .filter(|e| !skip_dir(&e.file_name().to_string_lossy()))
+        .map(|e| e.path())
+        .filter(|p| !p.join(".git").exists() && !detect_technologies(p).is_empty())
+        .collect();
+    out.sort_by_key(|p| p.to_string_lossy().to_lowercase());
+    out
 }
 
 /// Build a candidate for the repository at `repo`, found under `root`.
@@ -375,6 +398,31 @@ mod tests {
         let cancelled = Progress::default();
         cancelled.cancel.store(true, Ordering::Relaxed);
         assert!(scan_with_progress(tmp.path(), &cancelled).is_err());
+    }
+
+    #[test]
+    fn marker_projects_are_direct_children_without_git() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::create_dir_all(root.join("fresh")).unwrap();
+        fs::write(root.join("fresh/Cargo.toml"), "[package]").unwrap();
+        fs::create_dir_all(root.join("py")).unwrap();
+        fs::write(root.join("py/pyproject.toml"), "").unwrap();
+        // A repo is the git scan's job.
+        mkrepo(&root.join("repo"), None);
+        fs::write(root.join("repo/Cargo.toml"), "").unwrap();
+        // Skipped folders, plain folders, and anything deeper are ignored.
+        fs::create_dir_all(root.join("target")).unwrap();
+        fs::write(root.join("target/Cargo.toml"), "").unwrap();
+        fs::create_dir_all(root.join("notes")).unwrap();
+        fs::create_dir_all(root.join("group/deep")).unwrap();
+        fs::write(root.join("group/deep/Cargo.toml"), "").unwrap();
+
+        let names: Vec<String> = find_marker_projects(root)
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["fresh", "py"]);
     }
 
     #[test]

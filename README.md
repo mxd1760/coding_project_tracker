@@ -83,6 +83,15 @@ After an import, a **Choose a status** dialog goes through each new project one 
 
 A typical first run: import your code folder, which gives local projects and their groups, then import from GitHub. GitHub then fills in descriptions for the clones it recognizes and offers to add the repos you don't have locally.
 
+### Watched folders and the 📥 Inbox
+
+New projects are usually made outside the tracker (`cargo new`, `uv init`, Android Studio, Godot). To pick them up without another manual import, add the folders you work in under **👁 Watched folders…** (or click **👁 Watch this folder** after importing a folder). For each folder:
+
+- **Scan at startup:** the folder is checked in the background each time the app starts. In these folders, direct subfolders that have a project file (`Cargo.toml`, `pyproject.toml`, `project.godot`, `build.gradle`, …) but no git repository yet also count. Keep this to the few folders you create projects in, because a large folder on a slow drive takes a while.
+- **Group prefix:** the group of the folder itself. It's put in front of the groups found inside it, so watching a subfolder still gives full group paths. When you add a folder inside another watched folder, the prefix is filled in for you.
+
+**Check now** checks every watched folder, with progress and Cancel. Projects you don't track yet show up in **📥 Inbox (N)** in the toolbar. Nothing is added automatically: import the ones worth tracking (with the usual status dialog), or **Dismiss** the rest. Dismissed folders stay out of the inbox until you **Clear** them in the Watched folders window.
+
 ## Building and running
 
 You need a recent stable Rust toolchain, because the crate uses edition 2024.
@@ -117,7 +126,8 @@ src/
   import.rs    import candidates; matching against tracked projects and merge plans (no I/O)
   dupes.rs     finding likely duplicate projects and merging them (no I/O)
   selection.rs list selection: click, Ctrl/Shift-click and arrow-key rules (no I/O)
-  scan.rs      finding git repos on disk and reading their metadata
+  scan.rs      finding git repos (and project folders without git) on disk and reading their metadata
+  watch.rs     watched folders and the new-projects inbox: what counts as new (no SQL)
   github.rs    `gh repo list` / `gh api user` wrappers and JSON parsing
   launch.rs    opening folders, editor and terminal; running projects; self-launch detection
   icon.rs      the app icon, drawn in code, plus a .ico writer (no dependencies)
@@ -140,13 +150,13 @@ The package is named `coding_project_tracker`, while both the library and the bi
 ### db.rs
 
 - **Schema:** `projects` (including the nullable `group_path`, `run_command` and `editor`, the `favorite` flag and `purpose`), `tags` (`kind` + `name COLLATE NOCASE`, unique together; technologies, skills and labels), and the join table `project_tags` (`ON DELETE CASCADE`). Foreign keys are enabled on every connection, except while migrating.
-- **Migrations:** `MIGRATIONS` is an append-only list, and its version is tracked in `PRAGMA user_version`. The current version is 7: v2 added `group_path`, v3 added `run_command`, v4 added `favorite`, v5 rebuilt `tags` without its technology/skill-only CHECK so that labels fit, and v6 added `purpose` and turned the old Tutorial and Experiment statuses into labels (those projects became Archived and Workshop), and v7 added `editor`. Each step runs in its own transaction, with foreign keys off (rebuilding a table means dropping it, which would otherwise cascade) and a `PRAGMA foreign_key_check` before it commits. Before migrating an existing database, `Database::open` writes a copy alongside it (`projects.db.backup-v<N>`) with `VACUUM INTO`. A database from a *newer* schema is refused and left untouched.
+- **Migrations:** `MIGRATIONS` is an append-only list, and its version is tracked in `PRAGMA user_version`. The current version is 9: v2 added `group_path`, v3 added `run_command`, v4 added `favorite`, v5 rebuilt `tags` without its technology/skill-only CHECK so that labels fit, v6 added `purpose` and turned the old Tutorial and Experiment statuses into labels (those projects became Archived and Workshop), v7 added `editor`, v8 added `ownership`, and v9 added the `watched_folders` and `dismissed_paths` tables. Each step runs in its own transaction, with foreign keys off (rebuilding a table means dropping it, which would otherwise cascade) and a `PRAGMA foreign_key_check` before it commits. Before migrating an existing database, `Database::open` writes a copy alongside it (`projects.db.backup-v<N>`) with `VACUUM INTO`. A database from a *newer* schema is refused and left untouched.
 - **API:** `open`, `open_in_memory`, `create_project`, `get_project`, `update_project`, `set_status`, `set_favorite`, `archive_project`, `list_projects(&ProjectQuery)`, `list_tags(TagKind)`, `list_groups`, `status_counts`, `purpose_counts`, `rename_group` and `rename_tag`. The bulk methods `set_status_many`, `set_group_many`, `set_favorite_many`, `set_purpose_many`, `add_tag` and `remove_tag` each run in one transaction. `delete_projects` removes projects and their tag links. `merge_projects` saves the merged keeper and archives and labels the others, all or nothing; an Undecided keeper takes the others' purpose. `list_projects` loads every listed project's tags with a single query.
 - Timestamps are stored as UTC through chrono and displayed in local time.
 
 ### import.rs, scan.rs and github.rs
 
-`scan::scan_with_progress` and `github::fetch_repos` each produce a list of `import::Candidate`s. `import::plan` then compares each candidate with the existing projects and returns `Plan::New`, `Plan::Update { merged, changes, .. }` or `Plan::UpToDate`. Matching uses `dir_key` and `repo_key`, which normalize paths and URLs. `import::mark_foreign` and `import::apply_github_info` flag forks and other people's repos in a local scan. On Windows, `launch::quiet_command` runs helper processes such as `gh` without flashing a console window.
+`scan::scan_with_progress` and `github::fetch_repos` each produce a list of `import::Candidate`s. `import::plan` then compares each candidate with the existing projects and returns `Plan::New`, `Plan::Update { merged, changes, .. }` or `Plan::UpToDate`. Matching uses `dir_key` and `repo_key`, which normalize paths and URLs. `import::mark_foreign` and `import::apply_github_info` flag forks and other people's repos in a local scan; `github::flag_ownership` runs both. `watch::run` checks the watched folders on a background thread (`scan::find_git_repos`, plus `scan::find_marker_projects` for Scan-at-startup folders), and `watch::new_candidates` keeps only what isn't tracked, dismissed, or a folder containing a tracked project. On Windows, `launch::quiet_command` runs helper processes such as `gh` without flashing a console window.
 
 ### launch.rs
 

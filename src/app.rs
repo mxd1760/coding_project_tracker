@@ -14,6 +14,7 @@ use project_tracker::model::{
     parse_tags, suggestions, validate_repo_url,
 };
 use project_tracker::selection::Selection;
+use project_tracker::watch::{self, InboxResult, WatchedFolder};
 use project_tracker::{github, launch, scan};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -110,6 +111,18 @@ struct BulkForm {
 enum ImportSource {
     Folder(PathBuf),
     GitHub,
+    /// New projects found in the watched folders.
+    Inbox,
+}
+
+/// A background check of the watched folders.
+struct InboxJob {
+    rx: Receiver<InboxResult>,
+    progress: Arc<scan::Progress>,
+    /// The folders being checked.
+    paths: Vec<String>,
+    /// Started by the user ("Check now"), so report even when nothing is new.
+    manual: bool,
 }
 
 struct ImportRow {
@@ -147,27 +160,13 @@ impl ImportView {
             let result = match &job {
                 ImportSource::Folder(root) => {
                     scan::scan_with_progress(root, &job_progress).map(|mut found| {
-                        // Ask GitHub which clones are forks or someone else's.
-                        let note = if found.iter().any(|c| c.github_owner().is_some()) {
-                            match (github::current_login(), github::fetch_repos()) {
-                                (Ok(login), Ok(repos)) => {
-                                    import::mark_foreign(&mut found, &login);
-                                    import::apply_github_info(&mut found, &repos);
-                                    None
-                                }
-                                _ => Some(
-                                    "Couldn't reach the GitHub CLI (gh), so forks and clones of \
-                                     other people's repositories aren't flagged."
-                                        .to_string(),
-                                ),
-                            }
-                        } else {
-                            None
-                        };
+                        let note = github::flag_ownership(&mut found);
                         (found, note)
                     })
                 }
                 ImportSource::GitHub => github::fetch_repos().map(|repos| (repos, None)),
+                // Built from the inbox; never started as a job.
+                ImportSource::Inbox => Ok((Vec::new(), None)),
             };
             // The receiver is gone if the user cancelled; nothing to do then.
             let _ = tx.send(result);
@@ -182,6 +181,24 @@ impl ImportView {
             show_others: true,
             show_tracked: true,
         }
+    }
+
+    /// The inbox, shown as an import: every candidate is new.
+    fn inbox(candidates: Vec<Candidate>, existing: &[Project]) -> Self {
+        ImportView {
+            source: ImportSource::Inbox,
+            pending: None,
+            note: None,
+            progress: Arc::new(scan::Progress::default()),
+            rows: build_rows(candidates, existing, false),
+            error: None,
+            show_others: true,
+            show_tracked: true,
+        }
+    }
+
+    fn is_inbox(&self) -> bool {
+        matches!(self.source, ImportSource::Inbox)
     }
 
     fn is_github(&self) -> bool {
@@ -282,6 +299,22 @@ enum Action {
     SkipStatus,
     StopStatuses,
     Launch(i64, LaunchKind),
+    /// Show the new projects found in the watched folders.
+    OpenInbox,
+    /// Keep the selected inbox rows out of the inbox from now on.
+    DismissInbox,
+    OpenWatched,
+    CloseWatched,
+    /// Pick a folder to watch.
+    AddWatched,
+    WatchFolder(PathBuf),
+    RemoveWatched(String),
+    /// Change a watched folder: path, scan at startup, group prefix.
+    SetWatched(String, bool, Option<String>),
+    /// Check every watched folder now.
+    CheckWatched,
+    CancelCheck,
+    ClearDismissed,
 }
 
 #[derive(Clone, Copy)]
@@ -335,6 +368,14 @@ pub struct TrackerApp {
     rename: Option<RenameDialog>,
     status_queue: Option<StatusQueue>,
     message: Option<(String, bool)>,
+    /// Untracked projects found in the watched folders, waiting for the user.
+    inbox: Vec<Candidate>,
+    inbox_job: Option<InboxJob>,
+    watched: Vec<WatchedFolder>,
+    dismissed_count: usize,
+    /// The Watched folders window is open, with the group prefix typed for
+    /// each folder in `watched`.
+    watched_window: Option<Vec<String>>,
 }
 
 impl TrackerApp {
@@ -370,9 +411,149 @@ impl TrackerApp {
             rename: None,
             status_queue: None,
             message: None,
+            inbox: Vec::new(),
+            inbox_job: None,
+            watched: Vec::new(),
+            dismissed_count: 0,
+            watched_window: None,
         };
         app.reload();
+        app.reload_watched();
+        app.start_inbox_check(false);
         app
+    }
+
+    fn reload_watched(&mut self) {
+        match self.db.list_watched() {
+            Ok(w) => self.watched = w,
+            Err(e) => self.error(format!("Could not load watched folders: {e}")),
+        }
+        self.dismissed_count = self.db.dismissed_keys().map(|d| d.len()).unwrap_or(0);
+        if let Some(texts) = &mut self.watched_window {
+            *texts = self
+                .watched
+                .iter()
+                .map(|w| w.group_prefix.clone().unwrap_or_default())
+                .collect();
+        }
+    }
+
+    /// Check the watched folders on a background thread: only the
+    /// Scan-at-startup ones, or (`manual`) all of them.
+    fn start_inbox_check(&mut self, manual: bool) {
+        if self.inbox_job.is_some() {
+            return;
+        }
+        let folders: Vec<WatchedFolder> = self
+            .watched
+            .iter()
+            .filter(|w| manual || w.scan_at_startup)
+            .cloned()
+            .collect();
+        if folders.is_empty() {
+            if manual {
+                self.info("No folders are watched yet. Add one with \"Add folder…\".");
+            }
+            return;
+        }
+        let existing = match self.db.list_projects(&ProjectQuery::all()) {
+            Ok(ps) => ps,
+            Err(e) => return self.error(format!("Could not load projects: {e}")),
+        };
+        let dismissed = self.db.dismissed_keys().unwrap_or_default();
+        let (tx, rx) = mpsc::channel();
+        let progress = Arc::new(scan::Progress::default());
+        let job_progress = Arc::clone(&progress);
+        let paths = folders.iter().map(|f| f.path.clone()).collect();
+        std::thread::spawn(move || {
+            let _ = tx.send(watch::run(&folders, &existing, &dismissed, &job_progress));
+        });
+        self.inbox_job = Some(InboxJob {
+            rx,
+            progress,
+            paths,
+            manual,
+        });
+    }
+
+    /// Receive the watched-folder check's result, if it has arrived.
+    fn poll_inbox(&mut self, ctx: &egui::Context) {
+        let Some(job) = &self.inbox_job else {
+            return;
+        };
+        let result = match job.rx.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => {
+                ctx.request_repaint_after(Duration::from_millis(200));
+                return;
+            }
+            Err(TryRecvError::Disconnected) => {
+                Err("Checking the watched folders stopped unexpectedly.".to_string())
+            }
+        };
+        let Some(job) = self.inbox_job.take() else {
+            return;
+        };
+        let cancelled = job.progress.cancel.load(Ordering::Relaxed);
+        match result {
+            Ok((found, note)) => {
+                if let Err(e) = self.db.mark_scanned(&job.paths) {
+                    self.error(format!("Could not record the check: {e}"));
+                }
+                self.inbox = found;
+                // Something may have been imported while the check ran.
+                self.refresh_inbox();
+                self.reload_watched();
+                let n = self.inbox.len();
+                if job.manual || n > 0 || note.is_some() {
+                    let mut msg = match n {
+                        0 => "No new projects in the watched folders.".to_string(),
+                        _ => format!("{n} new project(s) in the watched folders: see 📥 Inbox."),
+                    };
+                    if let Some(note) = note {
+                        msg.push(' ');
+                        msg.push_str(&note);
+                    }
+                    self.info(msg);
+                }
+            }
+            Err(_) if cancelled => self.info("Stopped checking the watched folders."),
+            Err(e) => self.error(e),
+        }
+    }
+
+    /// Drop inbox entries that have since been imported or dismissed.
+    fn refresh_inbox(&mut self) {
+        if self.inbox.is_empty() {
+            return;
+        }
+        let (Ok(existing), Ok(dismissed)) = (
+            self.db.list_projects(&ProjectQuery::all()),
+            self.db.dismissed_keys(),
+        ) else {
+            return;
+        };
+        self.inbox = watch::new_candidates(std::mem::take(&mut self.inbox), &existing, &dismissed);
+    }
+
+    fn is_watched(&self, path: &Path) -> bool {
+        let key = import::dir_key(&path.display().to_string());
+        self.watched.iter().any(|w| import::dir_key(&w.path) == key)
+    }
+
+    fn watch_folder(&mut self, path: &Path) {
+        let path = path.display().to_string();
+        let prefix = watch::default_prefix(&path, &self.watched);
+        match self.db.add_watched(&path, false, prefix.as_deref()) {
+            Ok(()) => {
+                self.info(format!(
+                    "Watching {path}. \"Check now\" in Watched folders looks for new projects; \
+                     turn on \"Scan at startup\" to check it every time the app starts."
+                ));
+                self.reload_watched();
+            }
+            Err(e) => self.error(format!("Could not watch the folder: {e}")),
+        }
     }
 
     fn unset_count(&self) -> usize {
@@ -928,6 +1109,92 @@ impl TrackerApp {
                 Ok(msg) => self.info(msg),
                 Err(e) => self.error(e),
             },
+            Action::OpenInbox => match self.db.list_projects(&ProjectQuery::all()) {
+                Ok(existing) => {
+                    self.refresh_inbox();
+                    self.selection.clear();
+                    self.view =
+                        View::Import(Box::new(ImportView::inbox(self.inbox.clone(), &existing)));
+                }
+                Err(e) => self.error(format!("Could not load projects: {e}")),
+            },
+            Action::DismissInbox => {
+                let View::Import(iv) = &mut self.view else {
+                    return;
+                };
+                let keys: Vec<String> = iv
+                    .rows
+                    .iter()
+                    .filter(|r| r.selected && iv.is_visible(r))
+                    .filter_map(|r| r.candidate.local_dir.as_deref().map(import::dir_key))
+                    .collect();
+                if let Err(e) = self.db.dismiss_paths(&keys) {
+                    return self.error(format!("Could not dismiss: {e}"));
+                }
+                let gone = |c: &Candidate| {
+                    c.local_dir
+                        .as_deref()
+                        .is_some_and(|d| keys.contains(&import::dir_key(d)))
+                };
+                iv.rows.retain(|r| !gone(&r.candidate));
+                let empty = iv.rows.is_empty();
+                self.inbox.retain(|c| !gone(c));
+                if empty {
+                    self.view = View::Empty;
+                }
+                self.dismissed_count += keys.len();
+                self.info(format!(
+                    "Dismissed {} project(s). They won't come back to the inbox (Watched \
+                     folders → Clear brings them back).",
+                    keys.len()
+                ));
+            }
+            Action::OpenWatched => {
+                self.watched_window = Some(Vec::new());
+                self.reload_watched();
+            }
+            Action::CloseWatched => self.watched_window = None,
+            Action::AddWatched => {
+                if let Some(path) = rfd::FileDialog::new()
+                    .set_title("Choose a folder to watch for new projects")
+                    .pick_folder()
+                {
+                    if self.is_watched(&path) {
+                        self.info(format!("{} is already watched.", path.display()));
+                    } else {
+                        self.watch_folder(&path);
+                    }
+                }
+            }
+            Action::WatchFolder(path) => self.watch_folder(&path),
+            Action::RemoveWatched(path) => match self.db.remove_watched(&path) {
+                Ok(()) => {
+                    self.info(format!("Stopped watching {path}."));
+                    self.reload_watched();
+                }
+                Err(e) => self.error(format!("Could not remove the folder: {e}")),
+            },
+            Action::SetWatched(path, startup, prefix) => {
+                match self.db.add_watched(&path, startup, prefix.as_deref()) {
+                    Ok(()) => self.reload_watched(),
+                    Err(e) => self.error(format!("Could not change the folder: {e}")),
+                }
+            }
+            Action::CheckWatched => self.start_inbox_check(true),
+            Action::CancelCheck => {
+                if let Some(job) = &self.inbox_job {
+                    job.progress.cancel.store(true, Ordering::Relaxed);
+                }
+            }
+            Action::ClearDismissed => match self.db.clear_dismissed() {
+                Ok(n) => {
+                    self.info(format!(
+                        "Cleared {n} dismissal(s). \"Check now\" finds them again."
+                    ));
+                    self.reload_watched();
+                }
+                Err(e) => self.error(format!("Could not clear dismissals: {e}")),
+            },
         }
     }
 
@@ -1063,6 +1330,7 @@ impl TrackerApp {
             failures.push(format!("marking forks and others' repos as Contributing: {e}"));
         }
         self.reload();
+        self.refresh_inbox();
         let mut summary = format!(
             "Imported {} new project(s) and updated {}.",
             created.len(),
@@ -1239,6 +1507,7 @@ impl eframe::App for TrackerApp {
         let ctx = ui.ctx().clone();
 
         self.poll_import(&ctx);
+        self.poll_inbox(&ctx);
 
         egui::Panel::top("filters").show(ui, |ui| {
             ui.add_space(4.0);
@@ -1284,7 +1553,16 @@ impl eframe::App for TrackerApp {
                         [&self.groups, &self.technologies, &self.skills, &self.labels],
                         &mut actions,
                     ),
-                    View::Import(iv) => import_view(ui, iv, &mut actions),
+                    View::Import(iv) => {
+                        let watched = match &iv.source {
+                            ImportSource::Folder(root) => {
+                                let key = import::dir_key(&root.display().to_string());
+                                self.watched.iter().any(|w| import::dir_key(&w.path) == key)
+                            }
+                            _ => true,
+                        };
+                        import_view(ui, iv, watched, &mut actions)
+                    }
                     View::Bulk => bulk_view(
                         ui,
                         &self.selected_projects,
@@ -1304,6 +1582,7 @@ impl eframe::App for TrackerApp {
         self.merge_window(&ctx, &mut actions);
         self.delete_window(&ctx, &mut actions);
         self.rename_window(&ctx, &mut actions);
+        self.watched_window(&ctx, &mut actions);
         self.status_window(&ctx, &mut actions);
         self.keyboard(&ctx, &mut actions);
 
@@ -1350,6 +1629,37 @@ impl TrackerApp {
                 .clicked()
             {
                 actions.push(Action::ImportGitHub);
+            }
+            if !self.inbox.is_empty()
+                && ui
+                    .add_enabled(
+                        !busy,
+                        egui::Button::new(
+                            RichText::new(format!("📥 Inbox ({})", self.inbox.len())).strong(),
+                        ),
+                    )
+                    .on_hover_text(
+                        "New projects found in your watched folders that you don't track yet. \
+                         Import them or dismiss them.",
+                    )
+                    .on_disabled_hover_text(BUSY_HINT)
+                    .clicked()
+            {
+                actions.push(Action::OpenInbox);
+            }
+            if ui
+                .button("👁 Watched folders…")
+                .on_hover_text(
+                    "Folders checked for new projects, so they show up in the Inbox without \
+                     a manual import",
+                )
+                .clicked()
+            {
+                actions.push(Action::OpenWatched);
+            }
+            if self.inbox_job.is_some() {
+                ui.spinner();
+                ui.weak("Checking watched folders…");
             }
             let unset = self.unset_count();
             if unset > 0
@@ -2962,16 +3272,42 @@ fn tag_input(ui: &mut egui::Ui, text: &mut String, hint: &str, known: &[String])
     );
 }
 
-fn import_view(ui: &mut egui::Ui, iv: &mut ImportView, actions: &mut Vec<Action>) {
+fn import_view(
+    ui: &mut egui::Ui,
+    iv: &mut ImportView,
+    source_watched: bool,
+    actions: &mut Vec<Action>,
+) {
     let github = iv.is_github();
+    let inbox = iv.is_inbox();
     match &iv.source {
         ImportSource::Folder(root) => {
             ui.heading("Import from folder");
-            ui.weak(root.display().to_string());
+            ui.horizontal(|ui| {
+                ui.weak(root.display().to_string());
+                if !source_watched
+                    && ui
+                        .small_button("👁 Watch this folder")
+                        .on_hover_text(
+                            "Check this folder for new projects later, so they show up in the \
+                             Inbox without another import",
+                        )
+                        .clicked()
+                {
+                    actions.push(Action::WatchFolder(root.clone()));
+                }
+            });
         }
         ImportSource::GitHub => {
             ui.heading("Import from GitHub");
             ui.weak("Repositories owned by the account the GitHub CLI (gh) is signed in to.");
+        }
+        ImportSource::Inbox => {
+            ui.heading("📥 Inbox");
+            ui.weak(
+                "Projects in your watched folders that you don't track yet. Import the ones \
+                 worth tracking; dismiss the rest so they stop showing up here.",
+            );
         }
     }
     ui.separator();
@@ -3020,11 +3356,15 @@ fn import_view(ui: &mut egui::Ui, iv: &mut ImportView, actions: &mut Vec<Action>
             Plan::UpToDate { .. } => tracked += 1,
         }
     }
-    ui.label(format!(
-        "Found {} repositories: {new} new, {update} with information to add to projects you \
-         already track, and {tracked} already up to date.",
-        iv.rows.len()
-    ));
+    if inbox {
+        ui.label(format!("{new} new project(s)."));
+    } else {
+        ui.label(format!(
+            "Found {} repositories: {new} new, {update} with information to add to projects \
+             you already track, and {tracked} already up to date.",
+            iv.rows.len()
+        ));
+    }
 
     let selected = iv.selected_count();
     ui.horizontal_wrapped(|ui| {
@@ -3037,7 +3377,21 @@ fn import_view(ui: &mut egui::Ui, iv: &mut ImportView, actions: &mut Vec<Action>
         {
             actions.push(Action::ConfirmImport);
         }
-        if ui.button("Cancel").clicked() {
+        if inbox
+            && ui
+                .add_enabled(
+                    selected > 0,
+                    egui::Button::new(format!("Dismiss {selected} selected")),
+                )
+                .on_hover_text(
+                    "Not worth tracking: keep these out of the inbox from now on. Nothing on \
+                     disk is touched.",
+                )
+                .clicked()
+        {
+            actions.push(Action::DismissInbox);
+        }
+        if ui.button(if inbox { "Close" } else { "Cancel" }).clicked() {
             actions.push(Action::CancelImport);
         }
         ui.separator();
@@ -3716,6 +4070,131 @@ impl TrackerApp {
                     }
                 });
             });
+    }
+
+    fn watched_window(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
+        let Some(texts) = &mut self.watched_window else {
+            return;
+        };
+        let mut open = true;
+        egui::Window::new("Watched folders")
+            .id(egui::Id::new("watched_folders"))
+            .open(&mut open)
+            .collapsible(false)
+            .default_width(640.0)
+            .show(ctx, |ui| {
+                ui.label(
+                    "Projects in these folders that you don't track yet show up in the 📥 \
+                     Inbox. Folders set to scan at startup are checked in the background \
+                     each time the app starts, and also catch new subfolders that have a \
+                     project file but no git repository yet. Keep that to the few folders \
+                     you create projects in: a large folder on a slow drive can take minutes.",
+                );
+                ui.add_space(6.0);
+                if self.watched.is_empty() {
+                    ui.weak("No folders are watched yet.");
+                } else {
+                    egui::Grid::new("watched_grid")
+                        .num_columns(5)
+                        .striped(true)
+                        .spacing([10.0, 4.0])
+                        .show(ui, |ui| {
+                            ui.strong("Folder");
+                            ui.strong("Scan at startup");
+                            ui.strong("Group prefix")
+                                .on_hover_text(
+                                    "The group of the folder itself, put in front of the \
+                                     groups found inside it",
+                                );
+                            ui.strong("Last checked");
+                            ui.label("");
+                            ui.end_row();
+                            for (i, w) in self.watched.iter().enumerate() {
+                                ui.label(&w.path);
+                                let mut startup = w.scan_at_startup;
+                                if ui.checkbox(&mut startup, "").changed() {
+                                    actions.push(Action::SetWatched(
+                                        w.path.clone(),
+                                        startup,
+                                        w.group_prefix.clone(),
+                                    ));
+                                }
+                                ui.horizontal(|ui| {
+                                    if let Some(text) = texts.get_mut(i) {
+                                        suggest_field(
+                                            ui,
+                                            ("watched_prefix", i),
+                                            text,
+                                            &self.groups,
+                                            SuggestMode::Whole,
+                                            "none",
+                                            180.0,
+                                        );
+                                        let typed = normalize_group(text);
+                                        if typed != w.group_prefix
+                                            && ui.small_button("Save").clicked()
+                                        {
+                                            actions.push(Action::SetWatched(
+                                                w.path.clone(),
+                                                w.scan_at_startup,
+                                                typed,
+                                            ));
+                                        }
+                                    }
+                                });
+                                match w.last_scanned {
+                                    Some(t) => ui.label(ago(t)),
+                                    None => ui.weak("never"),
+                                };
+                                if ui.small_button("Remove").clicked() {
+                                    actions.push(Action::RemoveWatched(w.path.clone()));
+                                }
+                                ui.end_row();
+                            }
+                        });
+                }
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("➕ Add folder…").clicked() {
+                        actions.push(Action::AddWatched);
+                    }
+                    match &self.inbox_job {
+                        Some(job) => {
+                            ui.spinner();
+                            ui.label(format!(
+                                "Checking… {} folders, {} repositories",
+                                job.progress.folders.load(Ordering::Relaxed),
+                                job.progress.repos.load(Ordering::Relaxed),
+                            ));
+                            if ui.button("Cancel").clicked() {
+                                actions.push(Action::CancelCheck);
+                            }
+                        }
+                        None => {
+                            if ui
+                                .add_enabled(!self.watched.is_empty(), egui::Button::new("Check now"))
+                                .on_hover_text("Check every watched folder for new projects")
+                                .clicked()
+                            {
+                                actions.push(Action::CheckWatched);
+                            }
+                        }
+                    }
+                    ui.separator();
+                    ui.label(format!("Dismissed: {}", self.dismissed_count));
+                    if self.dismissed_count > 0
+                        && ui
+                            .small_button("Clear")
+                            .on_hover_text("Let dismissed projects show up in the inbox again")
+                            .clicked()
+                    {
+                        actions.push(Action::ClearDismissed);
+                    }
+                });
+            });
+        if !open {
+            actions.push(Action::CloseWatched);
+        }
     }
 }
 
