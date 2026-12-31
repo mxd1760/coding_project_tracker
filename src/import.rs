@@ -283,6 +283,7 @@ mod tests {
             editor: None,
             favorite: false,
             purpose: Default::default(),
+            ownership: Default::default(),
             created_at: now,
             updated_at: now,
         }

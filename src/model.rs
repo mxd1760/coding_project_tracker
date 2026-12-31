@@ -182,6 +182,58 @@ impl Purpose {
     }
 }
 
+/// Whose project it is: your own, or someone else's that you contribute to.
+/// Contributing projects get their own section at the bottom of the list but
+/// open and run like any other. Like [`Purpose`], changed only by
+/// `Database::set_ownership_many`, so edits and imports never touch it
+/// (except that importing someone else's repository marks it Contributing).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Ownership {
+    #[default]
+    Mine,
+    Contributing,
+}
+
+impl Ownership {
+    pub const ALL: [Ownership; 2] = [Ownership::Mine, Ownership::Contributing];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Ownership::Mine => "mine",
+            Ownership::Contributing => "contributing",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|o| o.as_str() == s)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Ownership::Mine => "Mine",
+            Ownership::Contributing => "Contributing",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Ownership::Mine => "Your own projects",
+            Ownership::Contributing => {
+                "Someone else's project that you contribute to (or a fork you work in)"
+            }
+        }
+    }
+
+    /// The other one, for toggle buttons.
+    pub fn toggled(self) -> Self {
+        match self {
+            Ownership::Mine => Ownership::Contributing,
+            Ownership::Contributing => Ownership::Mine,
+        }
+    }
+}
+
 /// The kinds of tag a project can carry. "Rust" is a technology; "systems
 /// programming" is a skill; a label is any user-defined collection such as
 /// "game jam" or "maybe duplicate". Unlike its single folder `group`, a
@@ -249,6 +301,9 @@ pub struct Project {
     /// Showcase or Workshop; see [`Purpose`]. Like `favorite`, not part of
     /// [`ProjectData`].
     pub purpose: Purpose,
+    /// Yours, or someone else's you contribute to; see [`Ownership`]. Not part
+    /// of [`ProjectData`].
+    pub ownership: Ownership,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -623,6 +678,8 @@ pub struct ProjectQuery {
     pub favorites_only: bool,
     /// Purposes left out of the list.
     pub hidden_purposes: Vec<Purpose>,
+    /// Ownerships left out of the list (e.g. only Contributing).
+    pub hidden_ownerships: Vec<Ownership>,
     pub sort: SortOrder,
 }
 
@@ -637,6 +694,7 @@ impl Default for ProjectQuery {
             group: None,
             favorites_only: false,
             hidden_purposes: Vec::new(),
+            hidden_ownerships: Vec::new(),
             sort: SortOrder::default(),
         }
     }
@@ -685,6 +743,19 @@ impl ProjectQuery {
         if !shown {
             self.hidden_purposes.push(purpose);
             self.hidden_purposes.sort();
+        }
+    }
+
+    pub fn shows_ownership(&self, ownership: Ownership) -> bool {
+        !self.hidden_ownerships.contains(&ownership)
+    }
+
+    /// Show or hide one ownership.
+    pub fn set_ownership_shown(&mut self, ownership: Ownership, shown: bool) {
+        self.hidden_ownerships.retain(|o| *o != ownership);
+        if !shown {
+            self.hidden_ownerships.push(ownership);
+            self.hidden_ownerships.sort();
         }
     }
 
@@ -885,6 +956,7 @@ mod tests {
             editor: Some("android-studio".into()),
             favorite: false,
             purpose: Purpose::Undecided,
+            ownership: Default::default(),
             created_at: now,
             updated_at: now,
         };

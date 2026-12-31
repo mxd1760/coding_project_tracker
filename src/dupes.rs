@@ -229,6 +229,7 @@ mod tests {
             editor: None,
             favorite: false,
             purpose: Default::default(),
+            ownership: Default::default(),
             created_at: Utc::now(),
             updated_at: Utc::now(),
         }

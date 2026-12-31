@@ -1,7 +1,7 @@
 //! SQLite persistence. All SQL in the application lives in this module.
 
 use crate::model::{
-    DUPLICATE_LABEL, Project, ProjectData, ProjectQuery, ProjectStatus, Purpose, SortOrder,
+    DUPLICATE_LABEL, Ownership, Project, ProjectData, ProjectQuery, ProjectStatus, Purpose, SortOrder,
     TagKind,
 };
 use std::collections::HashMap;
@@ -93,6 +93,10 @@ const MIGRATIONS: &[&str] = &[
     r#"
     ALTER TABLE projects ADD COLUMN editor TEXT;
     "#,
+    // v8: your own project, or someone else's you contribute to.
+    r#"
+    ALTER TABLE projects ADD COLUMN ownership TEXT NOT NULL DEFAULT 'mine';
+    "#,
 ];
 
 pub const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
@@ -177,9 +181,21 @@ impl FromSql for Purpose {
     }
 }
 
+impl ToSql for Ownership {
+    fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
+        Ok(ToSqlOutput::from(self.as_str()))
+    }
+}
+
+impl FromSql for Ownership {
+    fn column_result(value: ValueRef<'_>) -> FromSqlResult<Self> {
+        Ok(Ownership::parse(value.as_str()?).unwrap_or_default())
+    }
+}
+
 const PROJECT_COLUMNS: &str = "p.id, p.name, p.description, p.repo_url, p.local_dir, p.status, \
                                p.next_action, p.created_at, p.updated_at, p.group_path, \
-                               p.run_command, p.favorite, p.purpose, p.editor";
+                               p.run_command, p.favorite, p.purpose, p.editor, p.ownership";
 
 pub struct Database {
     conn: Connection,
@@ -403,6 +419,21 @@ impl Database {
         Ok(changed)
     }
 
+    /// Mark every project in `ids` as yours or as one you contribute to.
+    /// Leaves `updated_at` alone. Returns how many changed.
+    pub fn set_ownership_many(&mut self, ids: &[i64], ownership: Ownership) -> DbResult<usize> {
+        let tx = self.conn.transaction()?;
+        let mut changed = 0;
+        for id in ids {
+            changed += tx.execute(
+                "UPDATE projects SET ownership = ?1 WHERE id = ?2 AND ownership <> ?1",
+                params![ownership, id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(changed)
+    }
+
     /// Add the tag `name` of `kind` to every project in `ids`. Returns how many
     /// projects didn't have it yet.
     pub fn add_tag(&mut self, ids: &[i64], kind: TagKind, name: &str) -> DbResult<usize> {
@@ -589,6 +620,19 @@ impl Database {
         Ok(counts)
     }
 
+    /// How many projects have each ownership (ignoring every filter).
+    pub fn ownership_counts(&self) -> DbResult<HashMap<Ownership, usize>> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT ownership, COUNT(*) FROM projects GROUP BY ownership")?;
+        let mut counts = HashMap::new();
+        for row in stmt.query_map([], |r| Ok((r.get::<_, Ownership>(0)?, r.get::<_, i64>(1)?)))? {
+            let (o, n) = row?;
+            *counts.entry(o).or_insert(0) += n as usize;
+        }
+        Ok(counts)
+    }
+
     /// List projects matching `query`, in the requested order.
     pub fn list_projects(&self, query: &ProjectQuery) -> DbResult<Vec<Project>> {
         let mut sql = format!("SELECT {PROJECT_COLUMNS} FROM projects p WHERE 1 = 1");
@@ -642,6 +686,13 @@ impl Database {
             sql.push_str(&format!(" AND p.purpose NOT IN ({marks})"));
             for p in &query.hidden_purposes {
                 args.push(Value::Text(p.as_str().into()));
+            }
+        }
+        if !query.hidden_ownerships.is_empty() {
+            let marks = vec!["?"; query.hidden_ownerships.len()].join(", ");
+            sql.push_str(&format!(" AND p.ownership NOT IN ({marks})"));
+            for o in &query.hidden_ownerships {
+                args.push(Value::Text(o.as_str().into()));
             }
         }
 
@@ -776,6 +827,7 @@ fn project_from_row(row: &Row<'_>) -> rusqlite::Result<Project> {
         favorite: row.get(11)?,
         purpose: row.get(12)?,
         editor: row.get(13)?,
+        ownership: row.get(14)?,
         technologies: Vec::new(),
         skills: Vec::new(),
         labels: Vec::new(),
@@ -1572,6 +1624,28 @@ mod tests {
             Err(DbError::NotFound(999))
         ));
         assert_eq!(db.get_project(keep.id).unwrap().unwrap().name, "tracker");
+    }
+
+    #[test]
+    fn ownership_filters_counts_and_survives_edits() {
+        let mut db = Database::open_in_memory().unwrap();
+        let mine = db.create_project(&data("Mine", &[], &[])).unwrap();
+        let theirs = db.create_project(&data("Theirs", &[], &[])).unwrap();
+        assert_eq!(theirs.ownership, Ownership::Mine);
+        let n = db.set_ownership_many(&[mine.id, theirs.id], Ownership::Contributing).unwrap();
+        assert_eq!(n, 2);
+        db.set_ownership_many(&[mine.id], Ownership::Mine).unwrap();
+        // A judgment, not an edit: updated_at stays; editing keeps it.
+        let now = db.get_project(theirs.id).unwrap().unwrap();
+        assert_eq!(now.updated_at, theirs.updated_at);
+        db.update_project(theirs.id, &data("Theirs!", &[], &[])).unwrap();
+        assert_eq!(db.get_project(theirs.id).unwrap().unwrap().ownership, Ownership::Contributing);
+
+        let counts = db.ownership_counts().unwrap();
+        assert_eq!((counts[&Ownership::Mine], counts[&Ownership::Contributing]), (1, 1));
+        let mut q = all();
+        q.set_ownership_shown(Ownership::Mine, false);
+        assert_eq!(names(&db.list_projects(&q).unwrap()), vec!["Theirs!"]);
     }
 
     #[test]

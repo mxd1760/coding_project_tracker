@@ -10,7 +10,7 @@ use project_tracker::dupes::{self, DuplicateGroup};
 use project_tracker::import::{self, Candidate, Plan};
 use project_tracker::model::{
     DUPLICATE_LABEL, MAX_NAME_LEN, Project, ProjectForm, ProjectQuery, ProjectStatus, Purpose,
-    SortOrder, SuggestMode, TagKind, apply_suggestion, groups_with_ancestors, normalize_group,
+    Ownership, SortOrder, SuggestMode, TagKind, apply_suggestion, groups_with_ancestors, normalize_group,
     parse_tags, suggestions, validate_repo_url,
 };
 use project_tracker::selection::Selection;
@@ -248,6 +248,7 @@ enum Action {
     BulkGroup(Vec<i64>, Option<String>),
     BulkFavorite(Vec<i64>, bool),
     BulkPurpose(Vec<i64>, Purpose),
+    BulkOwnership(Vec<i64>, Ownership),
     /// Add (`true`) or remove tags of one kind.
     BulkTag(Vec<i64>, TagKind, Vec<String>, bool),
     FindDuplicates,
@@ -308,6 +309,8 @@ pub struct TrackerApp {
     status_counts: HashMap<ProjectStatus, usize>,
     /// How many projects have each purpose, ignoring filters.
     purpose_counts: HashMap<Purpose, usize>,
+    /// How many projects are yours and how many you contribute to.
+    ownership_counts: HashMap<Ownership, usize>,
     layout: ListLayout,
     view: View,
     /// Highlighted projects. One selected shows its details; more open the
@@ -352,6 +355,7 @@ impl TrackerApp {
             groups: Vec::new(),
             status_counts: HashMap::new(),
             purpose_counts: HashMap::new(),
+            ownership_counts: HashMap::new(),
             layout: persist.layout,
             view: View::Empty,
             selection: Selection::default(),
@@ -412,6 +416,10 @@ impl TrackerApp {
         }
         match self.db.purpose_counts() {
             Ok(c) => self.purpose_counts = c,
+            Err(e) => self.error(format!("Could not count projects: {e}")),
+        }
+        match self.db.ownership_counts() {
+            Ok(c) => self.ownership_counts = c,
             Err(e) => self.error(format!("Could not count projects: {e}")),
         }
         match self.db.status_counts() {
@@ -704,6 +712,23 @@ impl TrackerApp {
                 }
                 Err(e) => self.error(format!("Could not set purpose: {e}")),
             },
+            Action::BulkOwnership(ids, ownership) => {
+                match self.db.set_ownership_many(&ids, ownership) {
+                    Ok(n) => {
+                        let note = if n > 0 && !self.query.shows_ownership(ownership) {
+                            " (hidden by the Mine / Contributing filter)"
+                        } else {
+                            ""
+                        };
+                        self.info(format!(
+                            "Marked {n} project(s) as {}{note}.",
+                            ownership.label().to_lowercase()
+                        ));
+                        self.reload();
+                    }
+                    Err(e) => self.error(format!("Could not change ownership: {e}")),
+                }
+            }
             Action::Appraise => {
                 // The undecided projects in the list, in list order, so the
                 // filters (a group, a label) choose what to appraise.
@@ -1013,12 +1038,16 @@ impl TrackerApp {
         let mut notes = HashMap::new();
         let mut updated = 0;
         let mut failures = Vec::new();
+        let mut contributing = Vec::new();
         for row in iv.rows.iter().filter(|r| r.selected && iv.is_visible(r)) {
             let c = &row.candidate;
             match &row.plan {
                 Plan::New => match self.db.create_project(&c.to_new_project()) {
                     Ok(p) => {
                         created.push(p.id);
+                        if c.is_others() {
+                            contributing.push(p.id);
+                        }
                         notes.insert(p.id, candidate_note(c, github));
                     }
                     Err(e) => failures.push(format!("{}: {e}", c.name)),
@@ -1030,12 +1059,21 @@ impl TrackerApp {
                 Plan::UpToDate { .. } => {}
             }
         }
+        if let Err(e) = self.db.set_ownership_many(&contributing, Ownership::Contributing) {
+            failures.push(format!("marking forks and others' repos as Contributing: {e}"));
+        }
         self.reload();
-        let summary = format!(
+        let mut summary = format!(
             "Imported {} new project(s) and updated {}.",
             created.len(),
             updated
         );
+        if !contributing.is_empty() {
+            summary.push_str(&format!(
+                " {} fork(s) or other people's repos went under Contributing.",
+                contributing.len()
+            ));
+        }
         if failures.is_empty() {
             self.info(summary);
         } else {
@@ -1484,6 +1522,29 @@ impl TrackerApp {
                         Purpose::ALL.into_iter().filter(|o| *o != p).collect();
                 }
             }
+            ui.separator();
+            for o in Ownership::ALL {
+                let shown = self.query.shows_ownership(o);
+                let count = self.ownership_counts.get(&o).copied().unwrap_or(0);
+                let text = RichText::new(format!("{} {count}", o.label()));
+                let button = if shown {
+                    egui::Button::new(text.color(Color32::WHITE)).fill(ownership_color(o))
+                } else {
+                    egui::Button::new(text.weak().strikethrough())
+                };
+                let resp = ui.add(button).on_hover_text(format!(
+                    "{}\n\nClick to {} them. Right-click to show only them.",
+                    o.description(),
+                    if shown { "hide" } else { "show" },
+                ));
+                if resp.clicked() {
+                    self.query.set_ownership_shown(o, !shown);
+                }
+                if resp.secondary_clicked() {
+                    self.query.hidden_ownerships =
+                        Ownership::ALL.into_iter().filter(|x| *x != o).collect();
+                }
+            }
         });
 
         if self.query != before {
@@ -1542,31 +1603,34 @@ impl TrackerApp {
                     if !self.query.favorites_only {
                         show_favorites(ui, &self.projects, &mut cx);
                     }
-                    match self.layout {
-                        ListLayout::Folders => {
-                            let tree = GroupTree::build(&self.projects);
-                            show_tree(ui, &tree, "", &mut cx);
-                        }
-                        ListLayout::Labels => {
-                            let sections = build_sections(&self.projects, SectionBy::Label);
-                            show_sections(ui, sections, Some(TagKind::Label), &mut cx);
-                        }
-                        ListLayout::Flat => match self.query.sort {
-                            SortOrder::Status => {
-                                let sections = build_sections(&self.projects, SectionBy::Status);
-                                show_sections(ui, sections, None, &mut cx);
-                            }
-                            SortOrder::Technology => {
-                                let sections =
-                                    build_sections(&self.projects, SectionBy::Technology);
-                                show_sections(ui, sections, Some(TagKind::Technology), &mut cx);
-                            }
-                            _ => {
-                                for p in &self.projects {
-                                    project_row(ui, p, &mut cx, false);
-                                }
-                            }
-                        },
+                    // Your projects first; ones you contribute to in their
+                    // own section below, laid out the same way.
+                    let (mine, theirs): (Vec<&Project>, Vec<&Project>) = self
+                        .projects
+                        .iter()
+                        .partition(|p| p.ownership == Ownership::Mine);
+                    let (layout, sort) = (self.layout, self.query.sort);
+                    if theirs.is_empty() || mine.is_empty() {
+                        let only = if mine.is_empty() { &theirs } else { &mine };
+                        show_layout(ui, only, layout, sort, &mut cx);
+                    } else {
+                        show_layout(ui, &mine, layout, sort, &mut cx);
+                        ui.separator();
+                        let title = RichText::new(format!("Contributing ({})", theirs.len()))
+                            .strong()
+                            .color(ownership_color(Ownership::Contributing));
+                        egui::CollapsingHeader::new(title)
+                            .id_salt("contributing")
+                            .default_open(true)
+                            .show(ui, |ui| {
+                                // Keeps its folders' open/closed state apart
+                                // from same-named folders of your own.
+                                ui.push_id("contributing", |ui| {
+                                    show_layout(ui, &theirs, layout, sort, &mut cx);
+                                });
+                            })
+                            .header_response
+                            .on_hover_text(Ownership::Contributing.description());
                     }
                 });
             });
@@ -1895,6 +1959,18 @@ fn purpose_buttons(ui: &mut egui::Ui, current: Option<Purpose>) -> Option<Purpos
     picked
 }
 
+/// "Mark as mine" / "Mark as contributing".
+fn ownership_toggle_label(to: Ownership) -> String {
+    format!("Mark as {}", to.label().to_lowercase())
+}
+
+fn ownership_color(ownership: Ownership) -> Color32 {
+    match ownership {
+        Ownership::Mine => Color32::from_rgb(70, 110, 160),
+        Ownership::Contributing => Color32::from_rgb(130, 90, 160),
+    }
+}
+
 fn purpose_color(purpose: Purpose) -> Color32 {
     match purpose {
         Purpose::Showcase => Color32::from_rgb(190, 145, 30),
@@ -1972,9 +2048,9 @@ struct GroupTree<'a> {
 }
 
 impl<'a> GroupTree<'a> {
-    fn build(projects: &'a [Project]) -> Self {
+    fn build(projects: &[&'a Project]) -> Self {
         let mut root = GroupTree::default();
-        for p in projects {
+        for &p in projects {
             let mut node = &mut root;
             for seg in p.group.iter().flat_map(|g| g.split('/')) {
                 node = &mut node
@@ -1999,6 +2075,42 @@ impl<'a> GroupTree<'a> {
             ids.extend(sub.ids());
         }
         ids
+    }
+}
+
+/// The projects in the chosen layout: a folder tree, label sections, or flat
+/// (sectioned by status or technology when sorted that way).
+fn show_layout(
+    ui: &mut egui::Ui,
+    projects: &[&Project],
+    layout: ListLayout,
+    sort: SortOrder,
+    cx: &mut ListCtx<'_>,
+) {
+    match layout {
+        ListLayout::Folders => {
+            let tree = GroupTree::build(projects);
+            show_tree(ui, &tree, "", cx);
+        }
+        ListLayout::Labels => {
+            let sections = build_sections(projects, SectionBy::Label);
+            show_sections(ui, sections, Some(TagKind::Label), cx);
+        }
+        ListLayout::Flat => match sort {
+            SortOrder::Status => {
+                let sections = build_sections(projects, SectionBy::Status);
+                show_sections(ui, sections, None, cx);
+            }
+            SortOrder::Technology => {
+                let sections = build_sections(projects, SectionBy::Technology);
+                show_sections(ui, sections, Some(TagKind::Technology), cx);
+            }
+            _ => {
+                for p in projects {
+                    project_row(ui, p, cx, false);
+                }
+            }
+        },
     }
 }
 
@@ -2077,7 +2189,10 @@ enum SectionBy {
 /// Split the list under headings: one per status, technology or label. With
 /// technologies and labels a project appears under each of its tags, and
 /// untagged projects come last.
-fn build_sections(projects: &[Project], by: SectionBy) -> Vec<(String, Vec<&Project>)> {
+fn build_sections<'a>(
+    projects: &[&'a Project],
+    by: SectionBy,
+) -> Vec<(String, Vec<&'a Project>)> {
     let none = match by {
         SectionBy::Technology => NO_TECH,
         SectionBy::Label => NO_LABEL,
@@ -2211,6 +2326,17 @@ fn project_row(ui: &mut egui::Ui, p: &Project, cx: &mut ListCtx<'_>, quick_run: 
                 }
             } else if ui.button(favorite_label(p)).clicked() {
                 actions.push(Action::SetFavorite(p.id, !p.favorite));
+                ui.close();
+            }
+            if targets.len() > 1 {
+                for o in Ownership::ALL {
+                    if ui.button(format!("Mark all as {}", o.label().to_lowercase())).clicked() {
+                        actions.push(Action::BulkOwnership(targets.clone(), o));
+                        ui.close();
+                    }
+                }
+            } else if ui.button(ownership_toggle_label(p.ownership.toggled())).clicked() {
+                actions.push(Action::BulkOwnership(targets.clone(), p.ownership.toggled()));
                 ui.close();
             }
             ui.separator();
@@ -2350,6 +2476,14 @@ fn detail_view(ui: &mut egui::Ui, p: &Project, actions: &mut Vec<Action>) {
         {
             actions.push(Action::SetFavorite(p.id, !p.favorite));
         }
+        let other = p.ownership.toggled();
+        if ui
+            .button(ownership_toggle_label(other))
+            .on_hover_text(other.description())
+            .clicked()
+        {
+            actions.push(Action::BulkOwnership(vec![p.id], other));
+        }
         if ui
             .button("🗑 Delete…")
             .on_hover_text("Remove from the tracker for good (asks first). Del key")
@@ -2449,6 +2583,11 @@ fn detail_view(ui: &mut egui::Ui, p: &Project, actions: &mut Vec<Action>) {
                 p.purpose.label(),
                 p.purpose.description()
             ));
+            ui.end_row();
+
+            ui.strong("Ownership");
+            ui.colored_label(ownership_color(p.ownership), p.ownership.label())
+                .on_hover_text(p.ownership.description());
             ui.end_row();
 
             ui.strong("Group");
@@ -2933,6 +3072,10 @@ fn import_view(ui: &mut egui::Ui, iv: &mut ImportView, actions: &mut Vec<Action>
         ui.checkbox(
             &mut iv.show_others,
             format!("Show forks and others' repos ({others})"),
+        )
+        .on_hover_text(
+            "Check the ones you contribute to: they're imported under Contributing, \
+             in their own section of the list.",
         );
         ui.checkbox(&mut iv.show_tracked, "Show up-to-date");
     });
@@ -3085,6 +3228,17 @@ fn bulk_view(
             });
             ui.end_row();
 
+            ui.strong("Ownership");
+            ui.horizontal(|ui| {
+                for o in Ownership::ALL {
+                    let text = RichText::new(o.label()).color(ownership_color(o));
+                    if ui.button(text).on_hover_text(o.description()).clicked() {
+                        actions.push(Action::BulkOwnership(ids.clone(), o));
+                    }
+                }
+            });
+            ui.end_row();
+
             ui.strong("Group").on_hover_text(
                 "The folder-style group (one per project). Labels below let a \
                  project be in several collections at once.",
@@ -3145,7 +3299,7 @@ fn bulk_view(
     ui.add_space(4.0);
     egui::ScrollArea::horizontal().show(ui, |ui| {
         egui::Grid::new("bulk_compare")
-            .num_columns(10)
+            .num_columns(11)
             .striped(true)
             .spacing([12.0, 6.0])
             .show(ui, |ui| {
@@ -3154,6 +3308,7 @@ fn bulk_view(
                     "Name",
                     "Status",
                     "Purpose",
+                    "Ownership",
                     "Group",
                     "Labels",
                     "Technologies",
@@ -3186,6 +3341,7 @@ fn bulk_view(
                     });
                     status_badge(ui, p.status);
                     ui.colored_label(purpose_color(p.purpose), p.purpose.label());
+                    ui.colored_label(ownership_color(p.ownership), p.ownership.label());
                     ui.label(p.group.as_deref().unwrap_or("—"));
                     ui.label(join_or_dash(&p.labels));
                     ui.label(join_or_dash(&p.technologies));
