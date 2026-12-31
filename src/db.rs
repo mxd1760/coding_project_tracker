@@ -1,14 +1,14 @@
 //! SQLite persistence. All SQL in the application lives in this module.
 
 use crate::model::{
-    DUPLICATE_LABEL, Ownership, Project, ProjectData, ProjectQuery, ProjectStatus, Purpose, SortOrder,
-    TagKind,
+    DUPLICATE_LABEL, Ownership, Project, ProjectData, ProjectQuery, ProjectStatus, Purpose,
+    SortOrder, TagKind,
 };
 use crate::watch::WatchedFolder;
-use std::collections::{HashMap, HashSet};
 use chrono::{DateTime, Utc};
 use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSqlOutput, Value, ValueRef};
 use rusqlite::{Connection, OptionalExtension, Row, ToSql, Transaction, params, params_from_iter};
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -591,7 +591,11 @@ impl Database {
         }
         // An undecided keeper takes the others' purpose (Showcase wins).
         let purpose_of = |id: i64| -> DbResult<Purpose> {
-            Ok(tx.query_row("SELECT purpose FROM projects WHERE id = ?1", [id], |r| r.get(0))?)
+            Ok(
+                tx.query_row("SELECT purpose FROM projects WHERE id = ?1", [id], |r| {
+                    r.get(0)
+                })?,
+            )
         };
         if purpose_of(keeper)? == Purpose::Undecided {
             let mut best = Purpose::Undecided;
@@ -617,7 +621,9 @@ impl Database {
             .conn
             .prepare_cached("SELECT status, COUNT(*) FROM projects GROUP BY status")?;
         let counts = stmt
-            .query_map([], |r| Ok((r.get::<_, ProjectStatus>(0)?, r.get::<_, i64>(1)? as usize)))?
+            .query_map([], |r| {
+                Ok((r.get::<_, ProjectStatus>(0)?, r.get::<_, i64>(1)? as usize))
+            })?
             .collect::<Result<HashMap<_, _>, _>>()?;
         Ok(counts)
     }
@@ -768,8 +774,11 @@ impl Database {
         if projects.is_empty() {
             return Ok(());
         }
-        let index: HashMap<i64, usize> =
-            projects.iter().enumerate().map(|(i, p)| (p.id, i)).collect();
+        let index: HashMap<i64, usize> = projects
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (p.id, i))
+            .collect();
         for p in projects.iter_mut() {
             p.technologies.clear();
             p.skills.clear();
@@ -983,7 +992,12 @@ fn touch(tx: &Transaction<'_>, id: i64, now: DateTime<Utc>) -> DbResult<()> {
 }
 
 /// The UPDATE half of [`Database::update_project`].
-fn update_in(tx: &Transaction<'_>, id: i64, data: &ProjectData, now: DateTime<Utc>) -> DbResult<()> {
+fn update_in(
+    tx: &Transaction<'_>,
+    id: i64,
+    data: &ProjectData,
+    now: DateTime<Utc>,
+) -> DbResult<()> {
     let changed = tx.execute(
         "UPDATE projects
          SET name = ?1, description = ?2, repo_url = ?3, local_dir = ?4,
@@ -1242,7 +1256,9 @@ mod tests {
 
         // Status filter
         assert_eq!(
-            run(q(&|q| q.hidden_statuses = ProjectQuery::only(ProjectStatus::Paused).hidden_statuses)),
+            run(q(
+                &|q| q.hidden_statuses = ProjectQuery::only(ProjectStatus::Paused).hidden_statuses
+            )),
             vec!["beta CLI"]
         );
 
@@ -1355,7 +1371,13 @@ mod tests {
         assert_eq!(in_group("Ru_t"), vec!["e"]);
         assert_eq!(
             db.list_groups().unwrap(),
-            vec!["Ru_t", "Rust", "rust/Tinkering", "Rust/Tinkering/Deep", "Rustacean"]
+            vec![
+                "Ru_t",
+                "Rust",
+                "rust/Tinkering",
+                "Rust/Tinkering/Deep",
+                "Rustacean"
+            ]
         );
     }
 
@@ -1388,14 +1410,28 @@ mod tests {
         // Status: Active (newest first), Planned, Paused, Unset, Complete.
         assert_eq!(
             order(SortOrder::Status),
-            vec!["active-go", "active-rust", "planned-none", "paused-go", "unset-c", "done-rust"]
+            vec![
+                "active-go",
+                "active-rust",
+                "planned-none",
+                "paused-go",
+                "unset-c",
+                "done-rust"
+            ]
         );
         assert_eq!(ProjectQuery::default().sort, SortOrder::Status);
         // Technology: by first tech alphabetically ("egui" for active-rust),
         // then status, untagged last.
         assert_eq!(
             order(SortOrder::Technology),
-            vec!["unset-c", "active-rust", "active-go", "paused-go", "done-rust", "planned-none"]
+            vec![
+                "unset-c",
+                "active-rust",
+                "active-go",
+                "paused-go",
+                "done-rust",
+                "planned-none"
+            ]
         );
     }
 
@@ -1523,7 +1559,6 @@ mod tests {
         assert_eq!(fk_errors, None);
     }
 
-
     #[test]
     fn purpose_filters_counts_and_survives_edits() {
         let mut db = Database::open_in_memory().unwrap();
@@ -1533,7 +1568,11 @@ mod tests {
         assert_eq!(a.purpose, Purpose::Undecided);
 
         assert_eq!(db.set_purpose_many(&[a.id], Purpose::Showcase).unwrap(), 1);
-        assert_eq!(db.set_purpose_many(&[a.id, b.id], Purpose::Showcase).unwrap(), 1);
+        assert_eq!(
+            db.set_purpose_many(&[a.id, b.id], Purpose::Showcase)
+                .unwrap(),
+            1
+        );
         assert_eq!(db.set_purpose_many(&[b.id], Purpose::Workshop).unwrap(), 1);
         let a_now = db.get_project(a.id).unwrap().unwrap();
         assert_eq!(a_now.purpose, Purpose::Showcase);
@@ -1543,7 +1582,10 @@ mod tests {
         // Edits and status changes keep it.
         db.update_project(a.id, &ProjectData::from(&a_now)).unwrap();
         db.set_status(a.id, ProjectStatus::Complete).unwrap();
-        assert_eq!(db.get_project(a.id).unwrap().unwrap().purpose, Purpose::Showcase);
+        assert_eq!(
+            db.get_project(a.id).unwrap().unwrap().purpose,
+            Purpose::Showcase
+        );
 
         let counts = db.purpose_counts().unwrap();
         assert_eq!(counts[&Purpose::Showcase], 1);
@@ -1553,8 +1595,12 @@ mod tests {
         let mut q = all();
         q.set_purpose_shown(Purpose::Workshop, false);
         q.set_purpose_shown(Purpose::Undecided, false);
-        let names: Vec<String> =
-            db.list_projects(&q).unwrap().into_iter().map(|p| p.name).collect();
+        let names: Vec<String> = db
+            .list_projects(&q)
+            .unwrap()
+            .into_iter()
+            .map(|p| p.name)
+            .collect();
         assert_eq!(names, vec!["a"]);
     }
 
@@ -1615,7 +1661,10 @@ mod tests {
         assert!(real.labels.is_empty());
 
         assert_eq!(get(4).labels, vec!["Tutorial"]);
-        assert_eq!(db.list_tags(TagKind::Label).unwrap(), vec!["experiment", "Tutorial"]);
+        assert_eq!(
+            db.list_tags(TagKind::Label).unwrap(),
+            vec!["experiment", "Tutorial"]
+        );
     }
     #[test]
     fn shelved_statuses_hidden_by_default() {
@@ -1632,13 +1681,20 @@ mod tests {
             db.create_project(&d).unwrap();
         }
         let listed = |q: &ProjectQuery| {
-            let mut n: Vec<String> =
-                db.list_projects(q).unwrap().into_iter().map(|p| p.name).collect();
+            let mut n: Vec<String> = db
+                .list_projects(q)
+                .unwrap()
+                .into_iter()
+                .map(|p| p.name)
+                .collect();
             n.sort();
             n
         };
         assert_eq!(listed(&ProjectQuery::default()), vec!["a", "u", "x"]);
-        assert_eq!(listed(&ProjectQuery::only(ProjectStatus::Archived)), vec!["t"]);
+        assert_eq!(
+            listed(&ProjectQuery::only(ProjectStatus::Archived)),
+            vec!["t"]
+        );
         let mut q = ProjectQuery::default();
         q.set_shown(ProjectStatus::Abandoned, true);
         q.set_shown(ProjectStatus::Active, false);
@@ -1658,7 +1714,10 @@ mod tests {
 
         assert_eq!(db.set_status_many(&ab, ProjectStatus::Complete).unwrap(), 2);
         assert_eq!(db.set_status_many(&ab, ProjectStatus::Complete).unwrap(), 0);
-        assert_eq!(db.get_project(c.id).unwrap().unwrap().status, ProjectStatus::Planned);
+        assert_eq!(
+            db.get_project(c.id).unwrap().unwrap().status,
+            ProjectStatus::Planned
+        );
 
         assert_eq!(db.set_group_many(&ab, Some("Learning/Rust")).unwrap(), 2);
         assert_eq!(db.list_groups().unwrap(), vec!["Learning/Rust"]);
@@ -1673,7 +1732,11 @@ mod tests {
         assert_eq!(db.list_projects(&q).unwrap().len(), 2);
 
         // Labels: added once per project, matched case-insensitively.
-        assert_eq!(db.add_tag(&[a.id, b.id, c.id], TagKind::Label, "Jam").unwrap(), 3);
+        assert_eq!(
+            db.add_tag(&[a.id, b.id, c.id], TagKind::Label, "Jam")
+                .unwrap(),
+            3
+        );
         assert_eq!(db.add_tag(&[a.id], TagKind::Label, "jam").unwrap(), 0);
         assert_eq!(db.add_tag(&[a.id], TagKind::Label, "Tools").unwrap(), 1);
         let a_now = db.get_project(a.id).unwrap().unwrap();
@@ -1703,10 +1766,14 @@ mod tests {
     fn merge_archives_and_labels_the_others() {
         let mut db = Database::open_in_memory().unwrap();
         let keep = db.create_project(&data("tracker", &["Rust"], &[])).unwrap();
-        let old = db.create_project(&data("tracker-old", &["SQLite"], &[])).unwrap();
+        let old = db
+            .create_project(&data("tracker-old", &["SQLite"], &[]))
+            .unwrap();
         let other = db.get_project(old.id).unwrap().unwrap();
         let merged = crate::dupes::merge_into(&keep, &[&other]);
-        let kept = db.merge_projects(keep.id, &merged, &[keep.id, old.id]).unwrap();
+        let kept = db
+            .merge_projects(keep.id, &merged, &[keep.id, old.id])
+            .unwrap();
         assert_eq!(kept.technologies, vec!["Rust", "SQLite"]);
         assert_eq!(kept.status, ProjectStatus::Planned);
         let old = db.get_project(old.id).unwrap().unwrap();
@@ -1726,17 +1793,26 @@ mod tests {
         let mine = db.create_project(&data("Mine", &[], &[])).unwrap();
         let theirs = db.create_project(&data("Theirs", &[], &[])).unwrap();
         assert_eq!(theirs.ownership, Ownership::Mine);
-        let n = db.set_ownership_many(&[mine.id, theirs.id], Ownership::Contributing).unwrap();
+        let n = db
+            .set_ownership_many(&[mine.id, theirs.id], Ownership::Contributing)
+            .unwrap();
         assert_eq!(n, 2);
         db.set_ownership_many(&[mine.id], Ownership::Mine).unwrap();
         // A judgment, not an edit: updated_at stays; editing keeps it.
         let now = db.get_project(theirs.id).unwrap().unwrap();
         assert_eq!(now.updated_at, theirs.updated_at);
-        db.update_project(theirs.id, &data("Theirs!", &[], &[])).unwrap();
-        assert_eq!(db.get_project(theirs.id).unwrap().unwrap().ownership, Ownership::Contributing);
+        db.update_project(theirs.id, &data("Theirs!", &[], &[]))
+            .unwrap();
+        assert_eq!(
+            db.get_project(theirs.id).unwrap().unwrap().ownership,
+            Ownership::Contributing
+        );
 
         let counts = db.ownership_counts().unwrap();
-        assert_eq!((counts[&Ownership::Mine], counts[&Ownership::Contributing]), (1, 1));
+        assert_eq!(
+            (counts[&Ownership::Mine], counts[&Ownership::Contributing]),
+            (1, 1)
+        );
         let mut q = all();
         q.set_ownership_shown(Ownership::Mine, false);
         assert_eq!(names(&db.list_projects(&q).unwrap()), vec!["Theirs!"]);
@@ -1745,7 +1821,9 @@ mod tests {
     #[test]
     fn delete_removes_projects_their_links_and_unused_tags() {
         let mut db = Database::open_in_memory().unwrap();
-        let a = db.create_project(&data("A", &["Rust", "Kotlin"], &[])).unwrap();
+        let a = db
+            .create_project(&data("A", &["Rust", "Kotlin"], &[]))
+            .unwrap();
         let b = db.create_project(&data("B", &["Rust"], &[])).unwrap();
         let c = db.create_project(&data("C", &[], &["Testing"])).unwrap();
         assert_eq!(db.delete_projects(&[a.id, c.id, 999]).unwrap(), 2);
@@ -1754,7 +1832,10 @@ mod tests {
         // Kotlin and Testing were only on deleted projects.
         assert_eq!(db.list_tags(TagKind::Technology).unwrap(), vec!["Rust"]);
         assert!(db.list_tags(TagKind::Skill).unwrap().is_empty());
-        assert_eq!(db.get_project(b.id).unwrap().unwrap().technologies, vec!["Rust"]);
+        assert_eq!(
+            db.get_project(b.id).unwrap().unwrap().technologies,
+            vec!["Rust"]
+        );
     }
 
     #[test]
@@ -1786,7 +1867,8 @@ mod tests {
         db.remove_watched("C:/code").unwrap();
         assert_eq!(db.list_watched().unwrap().len(), 1);
 
-        db.dismiss_paths(&["c:/code/a".into(), "c:/code/b".into()]).unwrap();
+        db.dismiss_paths(&["c:/code/a".into(), "c:/code/b".into()])
+            .unwrap();
         db.dismiss_paths(&["c:/code/a".into()]).unwrap();
         assert_eq!(db.dismissed_keys().unwrap().len(), 2);
         assert_eq!(db.clear_dismissed().unwrap(), 2);
@@ -1808,7 +1890,10 @@ mod tests {
             db.create_project(&d).unwrap();
         }
         let before = db.list_projects(&all()).unwrap();
-        assert_eq!(db.rename_group("Rust/Tinkerng", "Rust/Tinkering").unwrap(), 2);
+        assert_eq!(
+            db.rename_group("Rust/Tinkerng", "Rust/Tinkering").unwrap(),
+            2
+        );
         assert_eq!(
             db.list_groups().unwrap(),
             vec!["Rust/Tinkering", "Rust/Tinkering/Deep", "Rust/Tinkerngs"]
@@ -1822,30 +1907,59 @@ mod tests {
         // A top-level rename carries everything below it.
         assert_eq!(db.rename_group("rust", "Rust Projects").unwrap(), 4);
         assert_eq!(db.rename_group("nothing", "x").unwrap(), 0);
-        assert!(db.list_groups().unwrap().iter().all(|g| g.starts_with("Rust Projects/")));
+        assert!(
+            db.list_groups()
+                .unwrap()
+                .iter()
+                .all(|g| g.starts_with("Rust Projects/"))
+        );
     }
 
     #[test]
     fn rename_tag_renames_or_merges() {
         let mut db = Database::open_in_memory().unwrap();
         let a = db.create_project(&data("a", &["Rsut"], &[])).unwrap();
-        let b = db.create_project(&data("b", &["Rust", "Rsut"], &[])).unwrap();
+        let b = db
+            .create_project(&data("b", &["Rust", "Rsut"], &[]))
+            .unwrap();
         db.create_project(&data("c", &["Godot"], &[])).unwrap();
 
         // Merging into an existing tag: b keeps a single Rust.
-        assert_eq!(db.rename_tag(TagKind::Technology, "rsut", "Rust").unwrap(), 2);
-        assert_eq!(db.get_project(a.id).unwrap().unwrap().technologies, vec!["Rust"]);
-        assert_eq!(db.get_project(b.id).unwrap().unwrap().technologies, vec!["Rust"]);
-        assert_eq!(db.list_tags(TagKind::Technology).unwrap(), vec!["Godot", "Rust"]);
+        assert_eq!(
+            db.rename_tag(TagKind::Technology, "rsut", "Rust").unwrap(),
+            2
+        );
+        assert_eq!(
+            db.get_project(a.id).unwrap().unwrap().technologies,
+            vec!["Rust"]
+        );
+        assert_eq!(
+            db.get_project(b.id).unwrap().unwrap().technologies,
+            vec!["Rust"]
+        );
+        assert_eq!(
+            db.list_tags(TagKind::Technology).unwrap(),
+            vec!["Godot", "Rust"]
+        );
 
         // Capitalization only.
-        assert_eq!(db.rename_tag(TagKind::Technology, "godot", "GODOT").unwrap(), 1);
-        assert_eq!(db.list_tags(TagKind::Technology).unwrap(), vec!["GODOT", "Rust"]);
+        assert_eq!(
+            db.rename_tag(TagKind::Technology, "godot", "GODOT")
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            db.list_tags(TagKind::Technology).unwrap(),
+            vec!["GODOT", "Rust"]
+        );
 
         // Kinds are separate, and a missing tag is a no-op.
         assert_eq!(db.rename_tag(TagKind::Label, "Rust", "x").unwrap(), 0);
         db.add_tag(&[a.id], TagKind::Label, "jam").unwrap();
         assert_eq!(db.rename_tag(TagKind::Label, "jam", "Game jam").unwrap(), 1);
-        assert_eq!(db.get_project(a.id).unwrap().unwrap().labels, vec!["Game jam"]);
+        assert_eq!(
+            db.get_project(a.id).unwrap().unwrap().labels,
+            vec!["Game jam"]
+        );
     }
 }

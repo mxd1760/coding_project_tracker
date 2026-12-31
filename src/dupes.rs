@@ -146,7 +146,9 @@ pub fn find_duplicates(projects: &[Project], numbered: bool) -> Vec<DuplicateGro
 }
 
 fn is_marked_duplicate(p: &Project) -> bool {
-    p.labels.iter().any(|l| l.eq_ignore_ascii_case(DUPLICATE_LABEL))
+    p.labels
+        .iter()
+        .any(|l| l.eq_ignore_ascii_case(DUPLICATE_LABEL))
 }
 
 /// Sort key putting the most promising copy first: not already a merged
@@ -275,7 +277,12 @@ mod tests {
 
     #[test]
     fn numbered_versions_only_when_asked() {
-        let ps = [project(1, "Marc"), project(2, "Marc-2"), project(3, "Challenge3"), project(4, "2048")];
+        let ps = [
+            project(1, "Marc"),
+            project(2, "Marc-2"),
+            project(3, "Challenge3"),
+            project(4, "2048"),
+        ];
         assert!(find_duplicates(&ps, false).is_empty());
         let groups = find_duplicates(&ps, true);
         assert_eq!(groups.len(), 1, "{groups:?}");
@@ -318,7 +325,10 @@ mod tests {
         let data = merge_into(&keep, &[&archived, &other]);
         assert_eq!(data.name, "Tracker");
         assert_eq!(data.local_dir.as_deref(), Some("C:\\keep"));
-        assert_eq!(data.repo_url.as_deref(), Some("https://github.com/me/tracker"));
+        assert_eq!(
+            data.repo_url.as_deref(),
+            Some("https://github.com/me/tracker")
+        );
         assert_eq!(data.description, "Old copy");
         assert_eq!(data.technologies, vec!["Rust", "SQLite"]);
         assert_eq!(data.labels, vec!["tools"]);

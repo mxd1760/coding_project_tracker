@@ -9,9 +9,9 @@ use project_tracker::db::Database;
 use project_tracker::dupes::{self, DuplicateGroup};
 use project_tracker::import::{self, Candidate, Plan};
 use project_tracker::model::{
-    DUPLICATE_LABEL, MAX_NAME_LEN, Project, ProjectForm, ProjectQuery, ProjectStatus, Purpose,
-    Ownership, SortOrder, SuggestMode, TagKind, apply_suggestion, groups_with_ancestors, normalize_group,
-    parse_tags, suggestions, validate_repo_url,
+    DUPLICATE_LABEL, MAX_NAME_LEN, Ownership, Project, ProjectForm, ProjectQuery, ProjectStatus,
+    Purpose, SortOrder, SuggestMode, TagKind, apply_suggestion, groups_with_ancestors,
+    normalize_group, parse_tags, suggestions, validate_repo_url,
 };
 use project_tracker::selection::Selection;
 use project_tracker::watch::{self, InboxResult, WatchedFolder};
@@ -1326,8 +1326,13 @@ impl TrackerApp {
                 Plan::UpToDate { .. } => {}
             }
         }
-        if let Err(e) = self.db.set_ownership_many(&contributing, Ownership::Contributing) {
-            failures.push(format!("marking forks and others' repos as Contributing: {e}"));
+        if let Err(e) = self
+            .db
+            .set_ownership_many(&contributing, Ownership::Contributing)
+        {
+            failures.push(format!(
+                "marking forks and others' repos as Contributing: {e}"
+            ));
         }
         self.reload();
         self.refresh_inbox();
@@ -1592,9 +1597,9 @@ impl eframe::App for TrackerApp {
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
-        let persist = UiPersistence { 
-            sort: self.query.sort, 
-            layout: self.layout 
+        let persist = UiPersistence {
+            sort: self.query.sort,
+            layout: self.layout,
         };
         eframe::set_value(storage, eframe::APP_KEY, &persist);
     }
@@ -2499,10 +2504,7 @@ enum SectionBy {
 /// Split the list under headings: one per status, technology or label. With
 /// technologies and labels a project appears under each of its tags, and
 /// untagged projects come last.
-fn build_sections<'a>(
-    projects: &[&'a Project],
-    by: SectionBy,
-) -> Vec<(String, Vec<&'a Project>)> {
+fn build_sections<'a>(projects: &[&'a Project], by: SectionBy) -> Vec<(String, Vec<&'a Project>)> {
     let none = match by {
         SectionBy::Technology => NO_TECH,
         SectionBy::Label => NO_LABEL,
@@ -2640,13 +2642,22 @@ fn project_row(ui: &mut egui::Ui, p: &Project, cx: &mut ListCtx<'_>, quick_run: 
             }
             if targets.len() > 1 {
                 for o in Ownership::ALL {
-                    if ui.button(format!("Mark all as {}", o.label().to_lowercase())).clicked() {
+                    if ui
+                        .button(format!("Mark all as {}", o.label().to_lowercase()))
+                        .clicked()
+                    {
                         actions.push(Action::BulkOwnership(targets.clone(), o));
                         ui.close();
                     }
                 }
-            } else if ui.button(ownership_toggle_label(p.ownership.toggled())).clicked() {
-                actions.push(Action::BulkOwnership(targets.clone(), p.ownership.toggled()));
+            } else if ui
+                .button(ownership_toggle_label(p.ownership.toggled()))
+                .clicked()
+            {
+                actions.push(Action::BulkOwnership(
+                    targets.clone(),
+                    p.ownership.toggled(),
+                ));
                 ui.close();
             }
             ui.separator();
@@ -2940,11 +2951,9 @@ fn detail_view(ui: &mut egui::Ui, p: &Project, actions: &mut Vec<Action>) {
             match (&p.editor, launch::effective_editor(p)) {
                 (Some(_), (launch::EditorChoice::Custom(c), _)) => ui.monospace(c),
                 (Some(_), (e, _)) => ui.label(e.name()),
-                (None, (e, _)) => ui
-                    .weak(format!("{}  (automatic)", e.name()))
-                    .on_hover_text(
-                        "Android Studio for Android projects, VS Code otherwise. Choose one with Edit.",
-                    ),
+                (None, (e, _)) => ui.weak(format!("{}  (automatic)", e.name())).on_hover_text(
+                    "Android Studio for Android projects, VS Code otherwise. Choose one with Edit.",
+                ),
             };
             ui.end_row();
 
@@ -3204,7 +3213,9 @@ fn editor_field(ui: &mut egui::Ui, editor: &mut String, techs: &[String], dir: &
     use launch::Editor;
     // "Custom" with nothing typed yet looks like "automatic" in the text, so
     // remember the choice (per form: the form is boxed, so its address holds).
-    let custom_id = ui.id().with(("editor_custom", editor as *const String as usize));
+    let custom_id = ui
+        .id()
+        .with(("editor_custom", editor as *const String as usize));
     let typed_custom = !editor.trim().is_empty() && Editor::parse(editor).is_none();
     let mut custom = typed_custom || ui.data(|d| d.get_temp::<bool>(custom_id)).unwrap_or(false);
     let auto = launch::suggested_editor(techs, (!dir.is_empty()).then(|| Path::new(dir)));
@@ -4101,11 +4112,10 @@ impl TrackerApp {
                         .show(ui, |ui| {
                             ui.strong("Folder");
                             ui.strong("Scan at startup");
-                            ui.strong("Group prefix")
-                                .on_hover_text(
-                                    "The group of the folder itself, put in front of the \
+                            ui.strong("Group prefix").on_hover_text(
+                                "The group of the folder itself, put in front of the \
                                      groups found inside it",
-                                );
+                            );
                             ui.strong("Last checked");
                             ui.label("");
                             ui.end_row();
@@ -4172,7 +4182,10 @@ impl TrackerApp {
                         }
                         None => {
                             if ui
-                                .add_enabled(!self.watched.is_empty(), egui::Button::new("Check now"))
+                                .add_enabled(
+                                    !self.watched.is_empty(),
+                                    egui::Button::new("Check now"),
+                                )
                                 .on_hover_text("Check every watched folder for new projects")
                                 .clicked()
                             {

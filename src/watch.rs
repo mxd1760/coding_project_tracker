@@ -83,7 +83,9 @@ pub fn new_candidates(
             };
             find_match(c, existing).is_none()
                 && !dismissed.contains(&key)
-                && !tracked_dirs.iter().any(|t| t.starts_with(&format!("{key}/")))
+                && !tracked_dirs
+                    .iter()
+                    .any(|t| t.starts_with(&format!("{key}/")))
                 && seen.insert(key)
         })
         .collect()
@@ -229,7 +231,10 @@ mod tests {
         let rust = format!("{root}{sep}Rust");
         let inner = format!("{rust}{sep}Tinkering Projects");
         let list = vec![watched(&root, None), watched(&rust, Some("Langs/Rust"))];
-        assert_eq!(default_prefix(&inner, &list).as_deref(), Some("Langs/Rust/Tinkering Projects"));
+        assert_eq!(
+            default_prefix(&inner, &list).as_deref(),
+            Some("Langs/Rust/Tinkering Projects")
+        );
         assert_eq!(default_prefix(&rust, &list[..1]).as_deref(), Some("Rust"));
         assert_eq!(default_prefix(&root, &list), None);
         assert_eq!(default_prefix(&format!("{root}x"), &list), None);

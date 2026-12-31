@@ -125,7 +125,9 @@ impl fmt::Display for ProjectStatus {
 /// of status (a Complete project can be a Showcase piece to polish).
 /// Like favorites, changed only by `Database::set_purpose_many`, so edits and
 /// imports never touch it.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
+)]
 #[serde(rename_all = "lowercase")]
 pub enum Purpose {
     #[default]
@@ -187,7 +189,9 @@ impl Purpose {
 /// open and run like any other. Like [`Purpose`], changed only by
 /// `Database::set_ownership_many`, so edits and imports never touch it
 /// (except that importing someone else's repository marks it Contributing).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
+)]
 #[serde(rename_all = "lowercase")]
 pub enum Ownership {
     #[default]
@@ -430,7 +434,10 @@ impl ProjectForm {
         };
 
         let group = normalize_group(&self.group);
-        if group.as_ref().is_some_and(|g| g.chars().count() > MAX_NAME_LEN) {
+        if group
+            .as_ref()
+            .is_some_and(|g| g.chars().count() > MAX_NAME_LEN)
+        {
             errors.push(format!("Group must be at most {MAX_NAME_LEN} characters."));
         }
 
@@ -501,7 +508,10 @@ pub fn groups_with_ancestors(groups: &[String]) -> Vec<String> {
         let parts: Vec<&str> = g.split('/').collect();
         for i in 1..=parts.len() {
             let prefix = parts[..i].join("/");
-            if !out.iter().any(|o| o.to_lowercase() == prefix.to_lowercase()) {
+            if !out
+                .iter()
+                .any(|o| o.to_lowercase() == prefix.to_lowercase())
+            {
                 out.push(prefix);
             }
         }
@@ -782,7 +792,11 @@ mod tests {
         let mut ranks: Vec<u8> = ProjectStatus::ALL.iter().map(|s| s.sort_rank()).collect();
         ranks.sort();
         ranks.dedup();
-        assert_eq!(ranks.len(), ProjectStatus::ALL.len(), "ranks must be distinct");
+        assert_eq!(
+            ranks.len(),
+            ProjectStatus::ALL.len(),
+            "ranks must be distinct"
+        );
         assert_eq!(ProjectStatus::Active.sort_rank(), 0);
         assert_eq!(ProjectStatus::by_rank()[0], ProjectStatus::Active);
         assert!(ProjectStatus::SHELVED.iter().all(|s| s.is_shelved()));
@@ -825,9 +839,15 @@ mod tests {
         let list = |t: &str| suggestions(t, &opts, SuggestMode::List);
         assert_eq!(list("Godot, ru"), vec!["Rust", "rust-analyzer", "Trusty"]);
         // Tags already in the list aren't offered again.
-        assert_eq!(list("rust, egui, "), vec!["Godot", "rust-analyzer", "Trusty"]);
+        assert_eq!(
+            list("rust, egui, "),
+            vec!["Godot", "rust-analyzer", "Trusty"]
+        );
 
-        assert_eq!(apply_suggestion("x", "Rust/Games", SuggestMode::Whole), "Rust/Games");
+        assert_eq!(
+            apply_suggestion("x", "Rust/Games", SuggestMode::Whole),
+            "Rust/Games"
+        );
         assert_eq!(apply_suggestion("eg", "egui", SuggestMode::List), "egui, ");
         assert_eq!(
             apply_suggestion("Rust ,  go", "Godot", SuggestMode::List),
@@ -847,7 +867,10 @@ mod tests {
 
         let only = ProjectQuery::only(ProjectStatus::Paused);
         assert_eq!(
-            ProjectStatus::ALL.iter().filter(|s| only.shows(**s)).count(),
+            ProjectStatus::ALL
+                .iter()
+                .filter(|s| only.shows(**s))
+                .count(),
             1
         );
         assert!(only.shows(ProjectStatus::Paused));
@@ -874,11 +897,7 @@ mod tests {
         assert_eq!(normalize_group(" / \\ "), None);
         assert_eq!(normalize_group("a\\b/ c  d "), Some("a/b/c d".into()));
         assert_eq!(
-            groups_with_ancestors(&[
-                "Rust/Tinkering".into(),
-                "rust/Games".into(),
-                "Godot".into()
-            ]),
+            groups_with_ancestors(&["Rust/Tinkering".into(), "rust/Games".into(), "Godot".into()]),
             vec!["Godot", "Rust", "rust/Games", "Rust/Tinkering"]
         );
     }

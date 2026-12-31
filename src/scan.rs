@@ -47,10 +47,7 @@ pub fn scan_with_progress(root: &Path, progress: &Progress) -> Result<Vec<Candid
     if progress.cancel.load(Ordering::Relaxed) {
         return Err("Scan cancelled.".to_string());
     }
-    Ok(repos
-        .iter()
-        .map(|repo| describe_repo(root, repo))
-        .collect())
+    Ok(repos.iter().map(|repo| describe_repo(root, repo)).collect())
 }
 
 /// Every folder under `root` (including `root` itself) that contains `.git`.
@@ -248,9 +245,12 @@ pub fn detect_technologies(repo: &Path) -> Vec<String> {
     add(has("gemfile"), "Ruby");
     add(has("pubspec.yaml"), "Dart");
     add(
-        ["app/src/main/AndroidManifest.xml", "src/main/AndroidManifest.xml"]
-            .iter()
-            .any(|m| repo.join(m).is_file()),
+        [
+            "app/src/main/AndroidManifest.xml",
+            "src/main/AndroidManifest.xml",
+        ]
+        .iter()
+        .any(|m| repo.join(m).is_file()),
         "Android",
     );
     add(has("index.html"), "HTML");
@@ -337,7 +337,10 @@ mod tests {
     fn finds_repos_and_records_folder_structure() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
-        mkrepo(&root.join("Rust/Tinkering/tracker"), Some("git@github.com:me/tracker.git"));
+        mkrepo(
+            &root.join("Rust/Tinkering/tracker"),
+            Some("git@github.com:me/tracker.git"),
+        );
         fs::write(root.join("Rust/Tinkering/tracker/Cargo.toml"), "").unwrap();
         fs::write(
             root.join("Rust/Tinkering/tracker/README.md"),
@@ -470,7 +473,10 @@ mod tests {
 
     #[test]
     fn readme_paragraph_skips_noise() {
-        assert_eq!(readme_paragraph("# T\n```\ncode\n```\n<p>x</p>\nHello\n"), Some("Hello".into()));
+        assert_eq!(
+            readme_paragraph("# T\n```\ncode\n```\n<p>x</p>\nHello\n"),
+            Some("Hello".into())
+        );
         assert_eq!(readme_paragraph("# Only a title\n"), None);
         let long = "a".repeat(400);
         assert_eq!(readme_paragraph(&long).unwrap().chars().count(), 301);

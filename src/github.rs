@@ -2,11 +2,12 @@
 //! (`gh`). Authentication is entirely gh's: run `gh auth login` once.
 
 use crate::import::Candidate;
-use chrono::{DateTime, Utc};
 use crate::launch::quiet_command;
+use chrono::{DateTime, Utc};
 use serde::Deserialize;
 
-const FIELDS: &str = "name,nameWithOwner,description,url,isArchived,isFork,pushedAt,primaryLanguage";
+const FIELDS: &str =
+    "name,nameWithOwner,description,url,isArchived,isFork,pushedAt,primaryLanguage";
 
 /// Up to this many repositories are listed.
 pub const LIMIT: usize = 1000;
@@ -33,7 +34,14 @@ struct GhLanguage {
 /// Repositories owned by the account `gh` is signed in to.
 pub fn fetch_repos() -> Result<Vec<Candidate>, String> {
     let output = quiet_command("gh")
-        .args(["repo", "list", "--limit", &LIMIT.to_string(), "--json", FIELDS])
+        .args([
+            "repo",
+            "list",
+            "--limit",
+            &LIMIT.to_string(),
+            "--json",
+            FIELDS,
+        ])
         .output()
         .map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {

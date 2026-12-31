@@ -193,7 +193,11 @@ impl EditorChoice {
                     .file_stem()
                     .map(|s| s.to_string_lossy().into_owned())
                     .unwrap_or_default();
-                if stem.is_empty() { "editor".into() } else { stem }
+                if stem.is_empty() {
+                    "editor".into()
+                } else {
+                    stem
+                }
             }
         }
     }
@@ -201,9 +205,12 @@ impl EditorChoice {
 
 /// Whether `dir` looks like an Android Studio (Gradle + manifest) project.
 pub fn is_android_project(dir: &Path) -> bool {
-    ["app/src/main/AndroidManifest.xml", "src/main/AndroidManifest.xml"]
-        .iter()
-        .any(|m| dir.join(m).is_file())
+    [
+        "app/src/main/AndroidManifest.xml",
+        "src/main/AndroidManifest.xml",
+    ]
+    .iter()
+    .any(|m| dir.join(m).is_file())
 }
 
 /// The editor to use when a project has none of its own: Android Studio for
@@ -224,7 +231,10 @@ pub fn effective_editor(p: &Project) -> (EditorChoice, bool) {
         Some(e) => (EditorChoice::from_stored(e), false),
         None => {
             let dir = p.local_dir.as_deref().map(Path::new);
-            (EditorChoice::Known(suggested_editor(&p.technologies, dir)), true)
+            (
+                EditorChoice::Known(suggested_editor(&p.technologies, dir)),
+                true,
+            )
         }
     }
 }
@@ -263,7 +273,11 @@ fn find_android_studio() -> Option<PathBuf> {
     let finder = if cfg!(windows) { "where.exe" } else { "which" };
     ["studio64", "studio"].iter().find_map(|name| {
         let out = quiet_command(finder).arg(name).output().ok()?;
-        let first = String::from_utf8_lossy(&out.stdout).lines().next()?.trim().to_string();
+        let first = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .next()?
+            .trim()
+            .to_string();
         (out.status.success() && !first.is_empty()).then(|| PathBuf::from(first))
     })
 }
@@ -454,7 +468,11 @@ mod tests {
             Some("cargo run --release")
         );
         assert_eq!(effective_command(&project(None, &["Python"], None)), None);
-        assert!(suggested_command(&["Godot".into()]).unwrap().contains("project.godot"));
+        assert!(
+            suggested_command(&["Godot".into()])
+                .unwrap()
+                .contains("project.godot")
+        );
     }
 
     #[test]
@@ -463,8 +481,12 @@ mod tests {
             assert_eq!(Editor::parse(e.key()), Some(e));
             assert_eq!(EditorChoice::from_stored(e.key()), EditorChoice::Known(e));
         }
-        assert_eq!(Editor::parse(" Android-Studio "), Some(Editor::AndroidStudio));
-        let custom = EditorChoice::from_stored(r#""C:\Program Files\JetBrains\bin\idea64.exe" --x"#);
+        assert_eq!(
+            Editor::parse(" Android-Studio "),
+            Some(Editor::AndroidStudio)
+        );
+        let custom =
+            EditorChoice::from_stored(r#""C:\Program Files\JetBrains\bin\idea64.exe" --x"#);
         assert_eq!(custom.name(), "idea64");
         assert_eq!(EditorChoice::from_stored("zed --new").name(), "zed");
         assert_eq!(EditorChoice::Known(Editor::VsCode).name(), "VS Code");
@@ -473,26 +495,41 @@ mod tests {
     #[test]
     fn suggests_android_studio_for_android_projects() {
         assert_eq!(suggested_editor(&["Rust".into()], None), Editor::VsCode);
-        assert_eq!(suggested_editor(&["kotlin".into()], None), Editor::AndroidStudio);
+        assert_eq!(
+            suggested_editor(&["kotlin".into()], None),
+            Editor::AndroidStudio
+        );
 
         let dir = std::env::temp_dir().join(format!("pt-android-{}", std::process::id()));
         let main = dir.join("app/src/main");
         std::fs::create_dir_all(&main).unwrap();
         assert_eq!(suggested_editor(&[], Some(&dir)), Editor::VsCode);
         std::fs::write(main.join("AndroidManifest.xml"), "<manifest/>").unwrap();
-        assert_eq!(suggested_editor(&["Java".into()], Some(&dir)), Editor::AndroidStudio);
+        assert_eq!(
+            suggested_editor(&["Java".into()], Some(&dir)),
+            Editor::AndroidStudio
+        );
 
         let mut p = project(Some(dir.to_str().unwrap()), &[], None);
-        assert_eq!(effective_editor(&p), (EditorChoice::Known(Editor::AndroidStudio), true));
+        assert_eq!(
+            effective_editor(&p),
+            (EditorChoice::Known(Editor::AndroidStudio), true)
+        );
         p.editor = Some("vscode".into());
-        assert_eq!(effective_editor(&p), (EditorChoice::Known(Editor::VsCode), false));
+        assert_eq!(
+            effective_editor(&p),
+            (EditorChoice::Known(Editor::VsCode), false)
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn custom_command_puts_the_folder_in() {
         let dir = Path::new(r"C:\code\my app");
-        assert_eq!(custom_command_line("subl -n", dir), r#"subl -n "C:\code\my app""#);
+        assert_eq!(
+            custom_command_line("subl -n", dir),
+            r#"subl -n "C:\code\my app""#
+        );
         assert_eq!(
             custom_command_line(r#"ed --path "{dir}" -w"#, dir),
             r#"ed --path "C:\code\my app" -w"#

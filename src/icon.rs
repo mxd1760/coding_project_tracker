@@ -170,7 +170,11 @@ mod tests {
         let mid = pixel(&px, SIZE / 2, SIZE / 2);
         assert_eq!(mid[3], 255, "centre is opaque");
         // The first status dot is green.
-        let dot = pixel(&px, (0.27 * SIZE as f32) as u32, (0.29 * SIZE as f32) as u32);
+        let dot = pixel(
+            &px,
+            (0.27 * SIZE as f32) as u32,
+            (0.29 * SIZE as f32) as u32,
+        );
         assert!(dot[1] > dot[0] && dot[1] > dot[2], "{dot:?}");
     }
 
